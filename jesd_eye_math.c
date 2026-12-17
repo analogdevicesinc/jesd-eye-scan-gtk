@@ -729,7 +729,6 @@ void eye_gnuplot_emit(FILE *gp, const struct eye_grid *g,
 	fprintf(gp, "set size 1,0.7\n");
 	fprintf(gp, "set view map\n");
 	fprintf(gp, "unset label\n");
-	fprintf(gp, "set contour base\n");
 	fprintf(gp, "set ylabel 'Vertical Offset (CODES)'\n");
 	fprintf(gp, "set xlabel 'Horizontal Offset (UI)'\n");
 	fprintf(gp, "set palette rgbformulae 7,5,15\n");
@@ -741,8 +740,8 @@ void eye_gnuplot_emit(FILE *gp, const struct eye_grid *g,
 		"set label 'Xilinx 2D Statistical Eye Scan' at graph 0.0,1.08 left front\n");
 	fprintf(gp, "set grid xtics ytics front lc rgb 'grey'\n");
 	fprintf(gp, "set cblabel 'BER 10E'\n");
-	fprintf(gp, "set cntrparam levels incremental -1,-1,%i\n", (int)log10(max_ber));
-	fprintf(gp, "set key inside left top vertical\n");
+	/* One row in the empty band above the scan area, clear of the eye */
+	fprintf(gp, "set key inside center top horizontal maxrows 1 width -2 samplen 2\n");
 	fprintf(gp,
 		"set arrow from -0.175,0 to 0,22.5 nohead front lw 1 lc rgb \'white\'\n");
 	fprintf(gp,
@@ -760,7 +759,7 @@ void eye_gnuplot_emit(FILE *gp, const struct eye_grid *g,
 	else
 		fprintf(gp, "set label 'V: %d (CODES)' at -0.48,-120 front\n", s.open_v_codes);
 
-	fprintf(gp, "splot '-' using 2:1:(log10($3)) with pm3d title ' '");
+	fprintf(gp, "splot '-' using 2:1:(log10($3)) with pm3d notitle");
 	for (k = 0; k < EYE_NUM_TARGETS; k++) {
 		if (!nsegs[k])
 			continue;
@@ -813,6 +812,8 @@ void eye_gnuplot_emit(FILE *gp, const struct eye_grid *g,
 	fprintf(gp, "set xrange [-0.5:0.5]\n");
 	fprintf(gp, "set yrange [1e-15:1]\n");
 	fprintf(gp, "set ytics 1e-15,1000,1\n");
+	/* Drop the eye panel key layout before setting the bathtub key */
+	fprintf(gp, "set key default\n");
 	fprintf(gp, "set key outside right top vertical\n");
 
 	for (k = 0; k < EYE_NUM_TARGETS; k++) {
