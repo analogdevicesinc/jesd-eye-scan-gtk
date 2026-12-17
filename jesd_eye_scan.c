@@ -37,6 +37,7 @@
 #include <locale.h>
 #include <limits.h>
 #include <stddef.h>
+#include <getopt.h>
 
 #include <gtk/gtk.h>
 #include <gtk/gtkx.h>
@@ -1451,8 +1452,71 @@ void jesd_core_selection_cb(GtkComboBoxText *combo_box, gpointer user_data)
 	create_and_fill_model(cnt, encoder);
 }
 
+static void usage(const char *prog)
+{
+	fprintf(stderr,
+		"Usage: %s [-p PATH | -u URI]\n"
+		"       %s [-p PATH | --uri URI] [--device LABEL] [--lane N] [--prescale P]\n"
+		"            [--mv-per-code MV] [--timeout S] --out BASE\n"
+		"\n"
+		"  -p, --path PATH     sysfs root prefix (e.g. an sshfs mount)\n"
+		"  -u, --uri URI       libiio context URI (e.g. ip:192.168.2.1)\n"
+		"\n"
+		"Headless capture (no display needed), enabled by --out:\n"
+		"  --device LABEL      transceiver label or name (optional with one)\n"
+		"  --lane N            lane to scan (default 0)\n"
+		"  --prescale P        prescale 0..%d (default 0)\n"
+		"  --mv-per-code MV    vertical scale for the vertical_mv CSV column\n"
+		"  --timeout S         scan timeout in seconds (default 600, 0: none)\n"
+		"  --out BASE          write BASE.csv and BASE.png\n",
+		prog, prog, MAX_PRESCALE);
+}
+
+static int parse_int(const char *arg, const char *name, long min, long max, long *val)
+{
+	char *end;
+
+	errno = 0;
+	*val = strtol(arg, &end, 0);
+	if (errno || end == arg || *end || *val < min || *val > max) {
+		fprintf(stderr, "Invalid %s: %s\n", name, arg);
+		return -EINVAL;
+	}
+
+	return 0;
+}
+
+enum {
+	OPT_DEVICE = 1000,
+	OPT_LANE,
+	OPT_PRESCALE,
+	OPT_OUT,
+	OPT_MV_PER_CODE,
+	OPT_TIMEOUT,
+};
+
 int main(int argc, char *argv[])
 {
+	static const struct option long_opts[] = {
+		{ "path",	 required_argument, NULL, 'p' },
+		{ "uri",	 required_argument, NULL, 'u' },
+		{ "device",	 required_argument, NULL, OPT_DEVICE },
+		{ "lane",	 required_argument, NULL, OPT_LANE },
+		{ "prescale",	 required_argument, NULL, OPT_PRESCALE },
+		{ "out",	 required_argument, NULL, OPT_OUT },
+		{ "mv-per-code", required_argument, NULL, OPT_MV_PER_CODE },
+		{ "timeout",	 required_argument, NULL, OPT_TIMEOUT },
+		{ "help",	 no_argument,	    NULL, 'h' },
+		{ NULL, 0, NULL, 0 }
+	};
+	struct eye_headless_opts headless = {
+		.lane = 0,
+		.prescale = 0,
+		.mv_per_code = 0,
+		.timeout_s = 600,
+	};
+	int headless_opt = 0;
+	long val;
 	GtkWidget *box2;
 	GtkWidget *box3;
 	GtkWidget *view;
@@ -1463,7 +1527,7 @@ int main(int argc, char *argv[])
 	char *uri = NULL;
 	opterr = 0;
 
-	while ((c = getopt(argc, argv, "p:u:")) != -1)
+	while ((c = getopt_long(argc, argv, "p:u:h", long_opts, NULL)) != -1)
 		switch (c) {
 		case 'p':
 			path = optarg;
@@ -1473,9 +1537,46 @@ int main(int argc, char *argv[])
 			uri = optarg;
 			remote = 1;
 			break;
+		case OPT_DEVICE:
+			headless.device = optarg;
+			headless_opt = 1;
+			break;
+		case OPT_LANE:
+			if (parse_int(optarg, "lane", 0, MAX_LANES - 1, &val))
+				return EXIT_FAILURE;
+			headless.lane = val;
+			headless_opt = 1;
+			break;
+		case OPT_PRESCALE:
+			if (parse_int(optarg, "prescale", 0, MAX_PRESCALE, &val))
+				return EXIT_FAILURE;
+			headless.prescale = val;
+			headless_opt = 1;
+			break;
+		case OPT_OUT:
+			headless.out = optarg;
+			break;
+		case OPT_MV_PER_CODE:
+			headless.mv_per_code = strtod(optarg, NULL);
+			headless_opt = 1;
+			break;
+		case OPT_TIMEOUT:
+			if (parse_int(optarg, "timeout", 0, INT_MAX, &val))
+				return EXIT_FAILURE;
+			headless.timeout_s = val;
+			headless_opt = 1;
+			break;
+		case 'h':
+			usage(argv[0]);
+			return 0;
 		case '?':
-			if (optopt == 'd' || optopt == 'p') {
-				fprintf(stderr, "Option -%c requires an argument.\n", optopt);
+			if (optopt == 0) {
+				fprintf(stderr, "Unknown or incomplete option `%s'.\n",
+					argv[optind - 1]);
+				usage(argv[0]);
+			} else if (optopt == 'u' || optopt == 'p' || optopt >= OPT_DEVICE) {
+				fprintf(stderr, "Option %s requires an argument.\n",
+					argv[optind - 1]);
 			} else if (isprint(optopt))
 				fprintf(stderr, "Unknown option `-%c'.\n%s [-p PATH] [-d DEVICEINDEX]\n",
 					optopt, argv[0]);
@@ -1492,6 +1593,17 @@ int main(int argc, char *argv[])
 
 	if (!path || !remote) {
 		path = "";
+	}
+
+	if (headless.out) {
+		/* Headless capture: no GTK, no display */
+		headless.uri = uri;
+		headless.sysroot = path;
+		return eye_headless_capture(&headless) ? EXIT_FAILURE : EXIT_SUCCESS;
+	} else if (headless_opt) {
+		fprintf(stderr, "--device, --lane, --prescale, --mv-per-code and --timeout need --out\n");
+		usage(argv[0]);
+		return EXIT_FAILURE;
 	}
 
 	if (uri) {

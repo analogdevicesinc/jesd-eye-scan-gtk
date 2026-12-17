@@ -115,7 +115,7 @@ endif()
 if(USE_JESD_EYE_SCAN)
     find_package(Threads REQUIRED)
     add_executable(${JESD_EYE_SCAN_TARGET} jesd_eye_scan.c jesd_eye_scan.h
-                   ${EYE_MATH_SOURCES} ${COMMON_SOURCES})
+                   jesd_eye_headless.c ${EYE_MATH_SOURCES} ${COMMON_SOURCES})
     target_link_libraries(jesd_eye_scan ${GTK3_LIBRARIES} m Threads::Threads)
     if(USE_LIBIIO)
         target_link_libraries(jesd_eye_scan ${LIBIIO_LIBRARIES})
@@ -135,6 +135,23 @@ if(BUILD_TESTS)
     target_include_directories(test_eye_math PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     target_link_libraries(test_eye_math m)
     add_test(NAME eye_math COMMAND test_eye_math)
+
+    if(USE_JESD_EYE_SCAN)
+        # Headless mode must fail cleanly when the device does not exist
+        add_test(NAME headless_missing_device
+                 COMMAND jesd_eye_scan -p ${CMAKE_CURRENT_BINARY_DIR}/no-such-root
+                         --device none --out ${CMAKE_CURRENT_BINARY_DIR}/none)
+        set_tests_properties(headless_missing_device PROPERTIES WILL_FAIL TRUE)
+
+        # End to end capture on a fake sysfs tree (needs gnuplot for the PNG)
+        find_program(GNUPLOT_EXECUTABLE gnuplot)
+        if(GNUPLOT_EXECUTABLE)
+            add_test(NAME headless_fake_sysfs
+                     COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/tests/headless_fake_sysfs.sh
+                             $<TARGET_FILE:test_eye_math> $<TARGET_FILE:jesd_eye_scan>
+                             ${CMAKE_CURRENT_BINARY_DIR}/headless_fake_sysfs)
+        endif()
+    endif()
 endif()
 
 # Set default install prefix to match Makefile

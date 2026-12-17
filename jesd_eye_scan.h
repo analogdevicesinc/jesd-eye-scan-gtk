@@ -35,4 +35,19 @@ int read_eye_buffer(struct jesd204b_xcvr_eyescan_info *info,
 /* "Aurora" for Aurora transceivers, "JESD204" otherwise */
 const char *eye_title_prefix(const struct jesd204b_xcvr_eyescan_info *info);
 
+/* Headless capture (jesd_eye_headless.c) */
+struct eye_headless_opts {
+	const char *uri;	/* libiio URI, or NULL for sysfs */
+	const char *sysroot;	/* sysfs root prefix (-p), or NULL */
+	const char *device;	/* transceiver label/name, NULL if only one */
+	const char *out;	/* output base name: <out>.csv, <out>.png */
+	int lane;
+	int prescale;
+	double mv_per_code;	/* vertical scale, <= 0 when unknown */
+	unsigned timeout_s;	/* scan timeout, 0 for none */
+};
+
+/* Returns 0 on success or a negative errno */
+int eye_headless_capture(const struct eye_headless_opts *o);
+
 #endif
