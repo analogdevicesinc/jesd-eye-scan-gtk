@@ -3,7 +3,9 @@
 *   @brief  JESD204 Status Information Utility
 *   @author Michael Hennerich (michael.hennerich@analog.com)
 ********************************************************************************
-* Copyright 2014-2025(c) Analog Devices, Inc. All rights reserved.
+* Copyright (c) 2019-2026 Analog Devices, Inc. All rights reserved.
+*
+* SPDX-License-Identifier: LicenseRef-ADI-BSD-5-Clause
 *
 * An ADI specific BSD license, which can be found in the top level directory
 * of this repository (LICENSE.txt), and also on-line at:
@@ -96,6 +98,8 @@ struct jesd204b_xcvr_eyescan_info {
 	unsigned num_lanes;
 	unsigned lpm;
 	unsigned long lane_rate;
+	int xcvr_type;		/* XT: field, -1 when not reported */
+	int ext_link_owner;	/* EXT: field, -1 when not reported */
 	char gt_interface_path[PATH_MAX];
 };
 

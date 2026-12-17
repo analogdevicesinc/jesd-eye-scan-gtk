@@ -3,7 +3,9 @@
  *   @brief  JESD204 Eye Scan Visualization Utility
  *   @author Michael Hennerich (michael.hennerich@analog.com)
 ********************************************************************************
-* Copyright 2014-2025(c) Analog Devices, Inc. All rights reserved.
+* Copyright (c) 2014-2026 Analog Devices, Inc. All rights reserved.
+*
+* SPDX-License-Identifier: LicenseRef-ADI-BSD-5-Clause
 *
 * An ADI specific BSD license, which can be found in the top level directory
 * of this repository (LICENSE.txt), and also on-line at:
@@ -40,6 +42,8 @@
 #include <gtk/gtkx.h>
 
 #include "jesd_common.h"
+#include "jesd_eye_math.h"
+#include "jesd_eye_scan.h"
 
 /* Wrapper to suppress deprecation warnings for color setting */
 #pragma GCC diagnostic push
@@ -293,121 +297,34 @@ int print_output_sys(void *err, const char *str, ...)
 	va_end(args);
 
 	if (err == stderr) {
-		fprintf(stderr, buf, NULL);
-		gtk_text_buffer_insert_with_tags_by_name(buffer, &iter,
-							 buf, -1, "red_bg",
-							 "lmarg", "bold", NULL);
+		fputs(buf, stderr);
+		if (buffer)
+			gtk_text_buffer_insert_with_tags_by_name(buffer, &iter,
+								 buf, -1, "red_bg",
+								 "lmarg", "bold", NULL);
 	} else if (err == stdout) {
-		fprintf(stdout, buf, NULL);
-		gtk_text_buffer_insert_with_tags_by_name(buffer, &iter,
-							 buf, -1, "bold",
-							 "lmarg", NULL);
+		fputs(buf, stdout);
+		if (buffer)
+			gtk_text_buffer_insert_with_tags_by_name(buffer, &iter,
+								 buf, -1, "bold",
+								 "lmarg", NULL);
 	}
 
 	/* Fix warning: variable ‘len’ set but not used [-Wunused-but-set-variable] */
 	return len;
 }
 
-static void analyse(struct jesd204b_xcvr_eyescan_info *info,
-		    unsigned long long *data, unsigned int width,
-		    unsigned int height, FILE *gp)
-{
-	unsigned *data_u32 = (unsigned *)data;
-	unsigned int x, y;
-	int xmin, xmax;
-	int ymin, ymax;
-
-	xmin = -1;
-	xmax = -1;
-	y = (height + 1) / 2;
-
-	for (x = 0; x < width; x++) {
-		if (!(info->lpm ? data_u32[y * width + x] & 0x0000FFFF :
-		      data[y * width + x] & 0xFFFF0000FFFF)) {
-			if (xmin == -1) {
-				xmin = x;
-			}
-
-			xmax = x;
-		}
-	}
-
-	ymin = -1;
-	ymax = -1;
-	x = (width + 1) / 2;
-
-	for (y = 0; y < height; y++) {
-		if (!(info->lpm ? data_u32[y * width + x] & 0x0000FFFF :
-		      data[y * width + x] & 0xFFFF0000FFFF)) {
-			if (ymin == -1) {
-				ymin = y;
-			}
-
-			ymax = y;
-		}
-	}
-
-	y = (height + 1) / 2;
-	x = (width + 1) / 2;
-	xmin -= x;
-	xmax -= x;
-	ymin -= y;
-	ymax -= y;
-
-	fprintf(gp, "set label 'Eye-Opening:' at -0.48,-90 front\n");
-	fprintf(gp, "set label 'H: %.3f (UI)' at -0.48,-105 front\n",
-		(float)xmax / ((float)info->es_hsize) - (float)xmin / ((float)info->es_hsize));
-	fprintf(gp, "set label 'V: %d (CODES)' at -0.48,-120 front\n",
-		ymax - ymin);
-
-	print_output_sys(stdout, "   H: %.3f (UI)\n",
-			 (float)xmax / ((float)info->es_hsize)  - (float)xmin / ((float)info->es_hsize));
-	print_output_sys(stdout, "   V: %d (CODES)\n", ymax - ymin);
-}
-
-double calc_ber(struct jesd204b_xcvr_eyescan_info *info,
-		unsigned long long smpl, unsigned prescale)
-{
-	unsigned long long err_ut0, err_ut1, cnt_ut0, cnt_ut1;
-	double ber;
-
-	if (info->lpm) {
-		err_ut0 = smpl & 0xFFFF;
-		cnt_ut0 = (smpl >> 16) & 0xFFFF;
-
-		if ((err_ut0) == 0) {
-			ber = 1 / (double)((info->cdr_data_width << (1 + prescale)) * cnt_ut0);
-		} else {
-			ber = err_ut0 / (double)((info->cdr_data_width << (1 + prescale)) * cnt_ut0);
-		}
-
-	} else {
-		err_ut0 = smpl & 0xFFFF;
-		err_ut1 = (smpl >> 32) & 0xFFFF;
-		cnt_ut0 = (smpl >> 16) & 0xFFFF;
-		cnt_ut1 = (smpl >> 48) & 0xFFFF;
-
-		if ((err_ut0 + err_ut1) == 0)
-			ber =
-				1 / (double)((info->cdr_data_width << (1 + prescale)) *
-					     (cnt_ut0 + cnt_ut1));
-		else
-			ber = (err_ut0 * cnt_ut1 + err_ut1 * cnt_ut0) /
-			      (double)(2 * (info->cdr_data_width << (1 + prescale)) * cnt_ut0 * cnt_ut1);
-	}
-
-	return ber;
-}
-
 int plot(struct jesd204b_xcvr_eyescan_info *info, char *file, unsigned lane,
 	 unsigned p, char *file_png)
 {
 	static FILE *gp = NULL;
-	int ret, i, cnt;
-	unsigned long long *buf;
-	unsigned *buf_lpm;
-
+	struct eye_plot_opts opts;
+	struct eye_summary s;
+	struct eye_grid g;
 	FILE *pFile;
+	size_t ret, cnt;
+	void *buf;
+	int err, k;
 
 	if (gp == NULL) {
 		gp = popen("gnuplot", "w");
@@ -424,22 +341,62 @@ int plot(struct jesd204b_xcvr_eyescan_info *info, char *file, unsigned lane,
 		return -1;
 	}
 
-	cnt = info->es_hsize * info->es_vsize;	/* X,Y */
+	cnt = (size_t)info->es_hsize * info->es_vsize;	/* X,Y */
 
 	/* Check for malloc size overflow */
-	size_t elem_size = info->lpm ? 4 : 8;
-	if (cnt > 0 && elem_size > SIZE_MAX / cnt) {
+	if (cnt > 0 && eye_word_size(info) > SIZE_MAX / cnt) {
 		print_output_sys(stderr, "Error: allocation size too large\n");
 		return -1;
 	}
 
-	buf = malloc(cnt * elem_size);
-	buf_lpm = (unsigned *) buf;
-
+	buf = malloc(cnt * eye_word_size(info));
 	if (buf == NULL) {
 		print_output_sys(stderr, "Error: Failed to allocate memory\n");
 		return -ENOMEM;
 	}
+
+	pFile = fopen(file, "r");
+	if (pFile == NULL) {
+		print_output_sys(stderr, "%s:%d: open %s failed\n", __func__, __LINE__, file);
+		free(buf);
+		return -ENOENT;
+	}
+	ret = fread(buf, eye_word_size(info), cnt, pFile);
+	fclose(pFile);
+
+	if (ret != cnt) {
+		print_output_sys(stderr, "%s:%d: read failed\n", __func__, __LINE__);
+		free(buf);
+		return -EINVAL;
+	}
+
+	err = eye_grid_init(&g, info, buf, p);
+	free(buf);
+	if (err) {
+		print_output_sys(stderr, "%s:%d: eye decode failed\n", __func__, __LINE__);
+		return err;
+	}
+
+	eye_grid_extrapolate(&g);
+	eye_grid_summary(&g, &s);
+
+	print_output_sys(stdout, "   H: %.3f (UI)\n", s.open_h_ui);
+	print_output_sys(stdout, "   V: %d (CODES)\n", s.open_v_codes);
+	print_output_sys(stdout, "Extrapolated (dual-Dirac):\n");
+	for (k = 0; k < EYE_NUM_TARGETS; k++) {
+		if (isnan(s.width_ui[k]))
+			print_output_sys(stdout, "   BER %.0e: H n/a", eye_target_ber[k]);
+		else
+			print_output_sys(stdout, "   BER %.0e: H %.3f (UI)", eye_target_ber[k],
+					 s.width_ui[k]);
+		if (isnan(s.height_codes[k]))
+			print_output_sys(stdout, " V n/a\n");
+		else
+			print_output_sys(stdout, " V %.1f (CODES)\n", s.height_codes[k]);
+	}
+
+	/* Start from defaults, the pipe is kept open between plots */
+	fprintf(gp, "reset\n");
 
 	if (file_png == NULL) {
 		/* This doesn't work for all versions of GTK/Gnuplot:
@@ -450,75 +407,28 @@ int plot(struct jesd204b_xcvr_eyescan_info *info, char *file, unsigned lane,
 		fprintf(gp, "set mouse nozoomcoordinates\n");
 		fprintf(gp, "set autoscale\n");
 	} else {
-		fprintf(gp, "set term png\n");
+		fprintf(gp, "set term png size %d,%d\n", EYE_PNG_WIDTH, EYE_PNG_HEIGHT);
 		fprintf(gp, "set output '%s'\n", file_png);
 	}
 
+	opts.title_prefix = eye_title_prefix(info);
+	opts.lane = lane;
+	opts.lane_rate_khz = info->lane_rate;
+	opts.lpm = info->lpm;
+	eye_gnuplot_emit(gp, &g, info, &opts);
 
-	fprintf(gp, "set decimalsign locale\n");
-	fprintf(gp, "set view map\n");
-	fprintf(gp, "unset label\n");
-	fprintf(gp, "set contour base\n");
-	fprintf(gp, "set ylabel 'Vertical Offset (CODES)'\n");
-	fprintf(gp, "set xlabel 'Horizontal Offset (UI)'\n");
-	fprintf(gp, "set palette rgbformulae 7,5,15\n");
-	fprintf(gp, "set title '"
-		"JESD204 Lane%i @ %.2f Gbps %s (Max BER %.1e)'\n",
-		lane, (double)info->lane_rate / 1000000, info->lpm ? "LPM" : "DFE",
-		calc_ber(info, 0xFFFF0000FFFF0000, p));
-
-	fprintf(gp,
-		"set label 'Xilinx 2D Statistical Eye Scan' at graph 0.0,1.2 left front\n");
-
-	fprintf(gp, "set grid xtics ytics front lc rgb 'grey'\n");
-	fprintf(gp, "set cblabel 'BER 10E'\n");
-	fprintf(gp, "set cntrparam levels incremental -1,-1,%i\n",
-		(int)log10(calc_ber(info, 0xFFFF0000FFFF0000, p)));
-	fprintf(gp,
-		"set arrow from -0.175,0 to 0,22.5 nohead front lw 1 lc rgb \'white\'\n");
-	fprintf(gp,
-		"set arrow from 0,22.5 to 0.175,0 nohead front lw 1 lc rgb \'white\'\n");
-	fprintf(gp,
-		"set arrow from 0.175,0 to 0,-22.5 nohead front lw 1 lc rgb \'white\'\n");
-	fprintf(gp,
-		"set arrow from 0,-22.5 to -0.175,0 nohead front lw 1 lc rgb \'white\'\n");
-	fprintf(gp, "set label 'MASK' at 0,0 center front tc rgb 'white'\n");
-
-	pFile = fopen(file, "r");
-	ret = fread(buf, info->lpm ? 4 : 8, cnt, pFile);
-	fclose(pFile);
-
-	if (ret != cnt) {
-		print_output_sys(stderr, "%s:%d: read failed\n", __func__, __LINE__);
-		return -EINVAL;
-	}
-
-	analyse(info, buf, info->es_hsize, info->es_vsize, gp);
-
-	fprintf(gp, "splot '-' using 2:1:(log10($3)) with pm3d title ' '\n");
-
+	if (file_png)
+		fprintf(gp, "unset output\n");
 	fflush(gp);
 
-	for (i = 0; i < cnt; i++) {
-		if (i % info->es_hsize == 0) {
-			fprintf(gp, "\n");
-		}
-
-		fprintf(gp, "%f %f %e\n",
-			((float)(i / info->es_hsize) - (info->es_vsize / 2)),
-			((float)(i % info->es_hsize) - (info->es_hsize / 2)) / (info->es_hsize - 1),
-			calc_ber(info, info->lpm ? buf_lpm[i] : buf[i], p));
-
-	}
-
-	fprintf(gp, "e\n");
-	fflush(gp);
-
-	if (buf) {
-		free(buf);
-	}
+	eye_grid_free(&g);
 
 	return 0;
+}
+
+const char *eye_title_prefix(const struct jesd204b_xcvr_eyescan_info *info)
+{
+	return info->ext_link_owner == 1 ? "Aurora" : "JESD204";
 }
 
 int write_sysfs(char *filename, char *basedir, char *val)
@@ -526,30 +436,31 @@ int write_sysfs(char *filename, char *basedir, char *val)
 	return jesd_write_attr(basedir, filename, val);
 }
 
-int get_eye_data(struct jesd204b_xcvr_eyescan_info *info, char *filename,
-		 char *basedir, char *filename_out)
+int read_eye_buffer(struct jesd204b_xcvr_eyescan_info *info,
+		    const char *filename, const char *basedir, void **out)
 {
-	FILE *sysfsfp = NULL, *pFile;
+	FILE *sysfsfp = NULL;
 	char temp[PATH_MAX];
-	unsigned long long *buf;
+	void *buf;
 	char *hex_buf = NULL;
-	char *hex_buf2 = NULL;
-	int ret = 0;
+	size_t cnt, elem_size, ret = 0;
+
+	*out = NULL;
+
 	/* Check for integer overflow */
 	if (info->es_hsize > 0 && info->es_vsize > UINT_MAX / info->es_hsize) {
 		return -EINVAL;
 	}
 
-	unsigned cnt = info->es_hsize * info->es_vsize;	/* X,Y */
+	cnt = (size_t)info->es_hsize * info->es_vsize;	/* X,Y */
 
 	/* Check for malloc size overflow */
-	size_t elem_size = info->lpm ? 4 : 8;
+	elem_size = eye_word_size(info);
 	if (cnt > 0 && elem_size > SIZE_MAX / cnt) {
 		return -EINVAL;
 	}
 
-	size_t total_size = cnt * elem_size;
-	buf = malloc(total_size);
+	buf = malloc(cnt * elem_size);
 
 	if (buf == NULL) {
 		return -ENOMEM;
@@ -558,106 +469,136 @@ int get_eye_data(struct jesd204b_xcvr_eyescan_info *info, char *filename,
 	/* Try libiio first if available */
 	if (g_jesd_iio_ctx) {
 		size_t chunk_size = 4095; /* 4096 - 1 for null terminator */
-		unsigned idx = 0;
+		size_t idx = 0;
+		long long int eye_data_available;
+		int err;
 
 		/* For libiio, construct the full filename path for reading */
 		struct iio_device *dev = get_iio_device_from_path(basedir);
 
+		if (!dev) {
+			print_output_sys(stderr, "%s: no IIO device for %s\n", __func__, basedir);
+			free(buf);
+			return -ENODEV;
+		}
+
 		/* Allocate buffer for hex string reads */
-		hex_buf2 = malloc(chunk_size + 1);
-		if (hex_buf2 == NULL) {
+		hex_buf = malloc(chunk_size + 1);
+		if (hex_buf == NULL) {
 			free(buf);
 			return -ENOMEM;
 		}
 
-		if (dev) {
-			long long int  eye_data_available;
-
-			/* Wait for data to be available */
-			do {
-				sleep(1);
-				ret = jesd_iio_device_attr_read_longlong(dev, "eye_data_available", &eye_data_available);
-				if (ret < 0 && ret != -EBUSY) {
-					fprintf(stderr, "Failed to read eye_data_available: %d\n", ret);
-					goto error_cleanup;
-				}
-			} while (ret == -EBUSY);
-
-			/* Read data in chunks until we have all bytes */
-			while (idx < cnt) {
-				hex_buf = hex_buf2;
-				ret = jesd_iio_device_attr_read(dev, "eye_data_partial", hex_buf, chunk_size + 1);
-				if (ret < 0) {
-					print_output_sys(stderr, "%s:%d: read failed (%d)\n",
-							 __func__, __LINE__, ret);
-					goto error_cleanup;
-				}
-
-
-				// Parse the comma-separated hex string
-				char *saveptr = NULL;
-				char *token = strtok_r(hex_buf, ",", &saveptr);
-
-				while (token && idx < cnt) {
-					if (info->lpm) {
-						((unsigned *)buf)[idx] = (unsigned)strtoul(token, NULL, 16);
-					} else {
-						((unsigned long long *)buf)[idx] = strtoull(token, NULL, 16);
-					}
-					token = strtok_r(NULL, ",", &saveptr);
-					idx++;
-				}
+		/* Wait for data to be available */
+		do {
+			sleep(1);
+			err = jesd_iio_device_attr_read_longlong(dev, "eye_data_available", &eye_data_available);
+			if (err < 0 && err != -EBUSY) {
+				fprintf(stderr, "Failed to read eye_data_available: %d\n", err);
+				goto error_cleanup;
 			}
-			ret = idx;
+		} while (err == -EBUSY);
+
+		/* Read data in chunks until we have all bytes */
+		while (idx < cnt) {
+			char *saveptr = NULL;
+			char *token;
+			size_t start = idx;
+
+			memset(hex_buf, 0, chunk_size + 1);
+			err = jesd_iio_device_attr_read(dev, "eye_data_partial", hex_buf, chunk_size + 1);
+			if (err < 0) {
+				print_output_sys(stderr, "%s:%d: read failed (%d)\n",
+						 __func__, __LINE__, err);
+				goto error_cleanup;
+			}
+
+			// Parse the comma-separated hex string
+			token = strtok_r(hex_buf, ",", &saveptr);
+
+			while (token && idx < cnt) {
+				if (info->lpm) {
+					((unsigned *)buf)[idx] = (unsigned)strtoul(token, NULL, 16);
+				} else {
+					((unsigned long long *)buf)[idx] = strtoull(token, NULL, 16);
+				}
+				token = strtok_r(NULL, ",", &saveptr);
+				idx++;
+			}
+
+			if (idx == start) {
+				/* No progress: the driver has no more data */
+				err = -EIO;
+				print_output_sys(stderr, "%s:%d: short eye data (%zu of %zu)\n",
+						 __func__, __LINE__, idx, cnt);
+				goto error_cleanup;
+			}
 		}
+		ret = idx;
+		free(hex_buf);
 	} else {
 		/* Use sysfs method */
 		snprintf(temp, sizeof(temp), "%s/%s", basedir, filename);
 		sysfsfp = fopen(temp, "r");
 
 		if (sysfsfp == NULL) {
+			int err = -errno;
+
 			free(buf);
-			return -errno;
+			return err;
 		}
 
-		ret = fread(buf, info->lpm ? 4 : 8, cnt, sysfsfp);
+		ret = fread(buf, elem_size, cnt, sysfsfp);
 		fclose(sysfsfp);
 	}
 
 	if (ret != cnt) {
-		print_output_sys(stderr, "%s:%d: read failed ret %d cnt %d\n", __func__, __LINE__, ret, cnt);
+		print_output_sys(stderr, "%s:%d: read failed ret %zu cnt %zu\n", __func__, __LINE__, ret, cnt);
+		free(buf);
 		return -EINVAL;
 	}
+
+	*out = buf;
+
+	return 0;
+
+error_cleanup:
+	free(hex_buf);
+	free(buf);
+	return -EIO;
+}
+
+int get_eye_data(struct jesd204b_xcvr_eyescan_info *info, char *filename,
+		 char *basedir, char *filename_out)
+{
+	size_t cnt = (size_t)info->es_hsize * info->es_vsize;
+	FILE *pFile;
+	void *buf;
+	int ret;
+
+	ret = read_eye_buffer(info, filename, basedir, &buf);
+	if (ret)
+		return ret;
 
 	pFile = fopen(filename_out, "w");
 
 	if (pFile == NULL) {
+		ret = -errno;
 		print_output_sys(stderr, "%s:%d: open failed\n", __func__, __LINE__);
 		free(buf);
-		return -errno;
+		return ret;
 	}
 
-	ret = fwrite(buf, info->lpm ? 4 : 8, cnt, pFile);
+	ret = fwrite(buf, eye_word_size(info), cnt, pFile) != cnt;
 	fclose(pFile);
 	free(buf);
 
-	if (ret != cnt) {
+	if (ret) {
 		print_output_sys(stderr, "%s:%d: write failed\n", __func__, __LINE__);
 		return -EINVAL;
 	}
 
-
 	return 0;
-error_cleanup:
-	if (sysfsfp)
-		fclose(sysfsfp);
-	if (hex_buf)
-		free(hex_buf);
-	if (buf)
-		free(buf);
-	return ret;
-
-
 }
 
 int get_eye(struct jesd204b_xcvr_eyescan_info *info, unsigned lane,
@@ -684,7 +625,7 @@ int get_eye(struct jesd204b_xcvr_eyescan_info *info, unsigned lane,
 	}
 
 	snprintf(temp, sizeof(temp), "Lane %d : %.2e",
-		 lane, calc_ber(info, 0xFFFF0000FFFF0000, prescale));
+		 lane, eye_calc_ber(info, 0xFFFF0000FFFF0000, prescale));
 
 	/* gdk_threads_enter() is deprecated */
 	gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(finished_eyes),
@@ -703,46 +644,21 @@ int get_eye(struct jesd204b_xcvr_eyescan_info *info, unsigned lane,
 int read_eyescan_info(const char *basedir,
 		      struct jesd204b_xcvr_eyescan_info *info)
 {
-	FILE *pFile;
-	char temp[PATH_MAX];
+	char buf[1024];
 	int ret;
 
-	if (g_jesd_iio_ctx && strstr(basedir, "iio:")) {
-		char buf[1024];
-		ret = jesd_read_attr(basedir, "eyescan_info", buf, sizeof(buf));
-		if (ret < 0) {
-			print_output_sys(stderr, "Failed to read eyescan_info attribute\n");
-			print_output_sys(stderr, "Select axi-adxcvr-rx device!\n");
-			return ret;
-		}
-
-		pFile = fmemopen(buf, strlen(buf), "r");
-		if (!pFile) {
-			return -errno;
-		}
-	} else {
-		snprintf(temp, sizeof(temp), "%s/eyescan_info", basedir);
-		pFile = fopen(temp, "r");
-
-		if (pFile == NULL) {
-			print_output_sys(stderr, "Failed to read JESD204 device file: %s\n",
-					 temp);
-
-			print_output_sys(stderr, "Select axi-adxcvr-rx device!\n");
-
-			return -errno;
-		}
+	/* Works for both sysfs paths and "iio:" devices */
+	ret = jesd_read_attr(basedir, "eyescan_info", buf, sizeof(buf));
+	if (ret < 0) {
+		print_output_sys(stderr, "Failed to read eyescan_info of %s\n", basedir);
+		print_output_sys(stderr, "Select axi-adxcvr-rx device!\n");
+		return ret;
 	}
 
-	ret = fscanf(pFile, "x%d,y%d CDRDW: %llu LPM: %d NL: %d LR: %lu\n",
-		     &info->es_hsize, &info->es_vsize, &info->cdr_data_width,
-		     &info->lpm, &info->num_lanes, &info->lane_rate);
-
-	fclose(pFile);
-
-	if (ret != 6) {
+	ret = eyescan_info_parse(buf, info);
+	if (ret) {
 		print_output_sys(stderr, "Failed to read full eyescan_info\n");
-		return -EINVAL;
+		return ret;
 	}
 
 	return 0;
@@ -819,7 +735,7 @@ void save_plot_pressed_cb(GtkButton *button, gpointer user_data)
 	}
 
 	for (i = 0; i <= MAX_PRESCALE; i++) {
-		tmp2 = calc_ber(info, 0xFFFF0000FFFF0000, i);
+		tmp2 = eye_calc_ber(info, 0xFFFF0000FFFF0000, i);
 		places = pow(10.0, round(abs(log10(tmp2))));
 		tmp2 = (round(tmp2 * places * 1000.0)) / (places * 1000.0);
 
@@ -900,7 +816,7 @@ void show_pressed_cb(GtkButton *button, gpointer user_data)
 	}
 
 	for (i = 0; i <= MAX_PRESCALE; i++) {
-		tmp2 = calc_ber(info, 0xFFFF0000FFFF0000, i);
+		tmp2 = eye_calc_ber(info, 0xFFFF0000FFFF0000, i);
 		places = pow(10.0, round(abs(log10(tmp2))));
 		tmp2 = (round(tmp2 * places * 1000.0)) / (places * 1000.0);
 
@@ -917,7 +833,7 @@ void show_pressed_cb(GtkButton *button, gpointer user_data)
 	print_output_sys(stdout, "LANE%d P(%d) @ %.2f Gbps\n", lane, prescale,
 			 (double)info->lane_rate / 1000000);
 	print_output_sys(stdout, "Eye Center:\n  ERR: 0 BER: %.3e\n",
-			 calc_ber(info, 0xFFFF0000FFFF0000, prescale));
+			 eye_calc_ber(info, 0xFFFF0000FFFF0000, prescale));
 
 	plot(info, eye_filename, lane, prescale, NULL);
 	g_free(item);  /* Use g_free for GTK allocated memory */
@@ -995,7 +911,7 @@ void device_select_pressed_cb(GtkComboBoxText *combo_box, gpointer user_data)
 	/* Populate min/max BER combo boxes */
 	for (i = 0; i <= MAX_PRESCALE; i++) {
 		snprintf(temp, sizeof(temp), "%.2e",
-			 calc_ber(info, 0xFFFF0000FFFF0000, i));
+			 eye_calc_ber(info, 0xFFFF0000FFFF0000, i));
 		gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(min_ber),
 					       (const gchar *)temp);
 		gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(max_ber),

@@ -99,6 +99,8 @@ endif()
 
 # Common source files
 set(COMMON_SOURCES jesd_common.c jesd_common.h)
+# Eye scan decoding, BER extrapolation and export (no GTK dependency)
+set(EYE_MATH_SOURCES jesd_eye_math.c jesd_eye_math.h)
 
 # jesd_status executable
 if(USE_JESD_STATUS)
@@ -112,7 +114,8 @@ endif()
 # jesd_eye_scan executable
 if(USE_JESD_EYE_SCAN)
     find_package(Threads REQUIRED)
-    add_executable(${JESD_EYE_SCAN_TARGET} jesd_eye_scan.c ${COMMON_SOURCES})
+    add_executable(${JESD_EYE_SCAN_TARGET} jesd_eye_scan.c jesd_eye_scan.h
+                   ${EYE_MATH_SOURCES} ${COMMON_SOURCES})
     target_link_libraries(jesd_eye_scan ${GTK3_LIBRARIES} m Threads::Threads)
     if(USE_LIBIIO)
         target_link_libraries(jesd_eye_scan ${LIBIIO_LIBRARIES})
@@ -122,6 +125,16 @@ endif()
 # jesd204_topology executable (standalone, no external dependencies)
 if(USE_JESD204_TOPOLOGY)
     add_executable(${JESD204_TOPOLOGY_TARGET} jesd204_topology.c)
+endif()
+
+# Unit tests (ctest)
+option(BUILD_TESTS "Build the unit tests" ON)
+if(BUILD_TESTS)
+    enable_testing()
+    add_executable(test_eye_math tests/test_eye_math.c ${EYE_MATH_SOURCES})
+    target_include_directories(test_eye_math PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_link_libraries(test_eye_math m)
+    add_test(NAME eye_math COMMAND test_eye_math)
 endif()
 
 # Set default install prefix to match Makefile
