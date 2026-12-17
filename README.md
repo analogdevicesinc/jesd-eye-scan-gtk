@@ -94,6 +94,7 @@ make clean              # Clean build artifacts
 ### Build Configuration Options
 - **Default**: Sysfs-only support (no additional dependencies)
 - **-DUSE_LIBIIO=ON**: Enable libiio support for remote access
+- **-DBUILD_TESTS=OFF**: Skip the unit tests (built by default, run with `ctest`)
 
 
 ## Installation
@@ -194,6 +195,139 @@ sudo sshfs -o allow_other -o sync_read root@target:/ /mnt/remote
 sudo sshfs -o allow_other -o sync_read root@target:/ /mnt/remote
 ./jesd_status -p /mnt/remote
 ```
+
+## Aurora links
+
+The eye scan and status tools also work on Aurora 64B66B links whose
+transceivers are wrapped by `axi_adxcvr`. The Aurora core owns the GT
+(reset, clocking and the link), and `axi_adxcvr` only monitors it: eye
+scan, PRBS and loopback.
+
+### Requirements
+
+- **HDL**: `axi_adxcvr` 17.06.a or later (`VERSION` 0x00110661), built with
+  `LINK_OWNER_EXT=1` (external link owner mode) and connected to the
+  Aurora core through `util_adxcvr_aurora`. The ES engine must be present,
+  so use an RX instance (`TX_OR_RX_N=0`) with its `m_axi` connected to
+  memory.
+  For link status, add `axi_aurora_status` (and `aurora_prbs_gen_check` for the
+  payload counters).
+- **Linux**: the `axi_adxcvr` driver in monitor-only mode. The driver
+  enables it from the synthesis bit, or from the DT property
+  `adi,external-link-owner`, and `adi,lane-rate-khz` is required. In this
+  mode the driver never resets or retunes the GT, and `eyescan_info` ends
+  with `XT: <type> EXT: 1`. Give the transceiver a DT `label` that contains
+  `axi-adxcvr`, for example `axi-adxcvr-aurora-a`, so the tools find it
+  over libiio.
+- **Linux, link status**: the `axi-aurora-status` driver. Point its
+  `adi,xcvr` phandle at the transceiver, so that its `xcvr_label`
+  attribute pairs the two.
+- **Host**: `gnuplot`. The GUI needs the x11 terminal (`gnuplot-x11`). The
+  headless mode only needs the png terminal (`gnuplot-nox` is enough).
+  Remote access needs libiio (`-DUSE_LIBIIO=ON`) and `iiod` on the target.
+
+A transceiver is treated as Aurora when its `eyescan_info` reports
+`EXT: 1`, or when the `xcvr_label` of an `axi-aurora-status` device names
+it (its IIO label, DT label or platform device name). Older drivers that
+print `eyescan_info` without `XT`/`EXT` keep working.
+
+### GUI
+
+```bash
+./jesd_eye_scan -u ip:192.168.2.1
+```
+
+- **Status Information**: the `axi-aurora-status` devices are listed after the
+  JESD204 cores as `aurora:<label>`. Selecting one shows the Aurora link
+  status in place of the JESD204 link and lane status:
+  - channel up, lane up mask, GT PLL lock, MMCM lock, payload checker lock
+  - soft error, hard error, link drop and payload error counters
+  - payload word count
+  Expected values are green, others red. **Clear counters** resets the
+  counters.
+- **Eye Scan**: select the transceiver (e.g. `axi-adxcvr-aurora-a`). The
+  Info box shows that it is an Aurora transceiver, and the Status
+  Information page switches to its status device. Scans work as for
+  JESD204. The plot title says Aurora.
+
+`jesd_status -u ip:192.168.2.1` lists the same status devices after the
+JESD204 cores. Press `c` to clear the counters of the selected one.
+
+### Headless capture
+
+`--out` captures one lane without a display, for CI and rate sweeps:
+
+```bash
+./jesd_eye_scan --uri ip:192.168.2.1 --device axi-adxcvr-aurora-a \
+                --lane 0 --prescale 6 --out zcu102_aurora_a_10g3125
+```
+
+| Option | Meaning |
+|--------|---------|
+| `--uri URI` / `-p PATH` | libiio context, or a sysfs root (local `/` by default) |
+| `--device LABEL` | Transceiver label (libiio), platform device or DT label (sysfs). Optional when there is only one |
+| `--lane N` | Lane to scan (default 0) |
+| `--prescale P` | ES prescale 0..31 (default 0). Each step doubles the samples per point and halves the BER floor |
+| `--mv-per-code MV` | Vertical scale, used to fill the `vertical_mv` column |
+| `--timeout S` | Scan timeout in seconds (default 600, 0 for none) |
+| `--out BASE` | Write `BASE.csv` and `BASE.png` |
+
+The tool starts the scan the same way as the GUI, waits until the driver
+reports it is done, and reads the eye. It then prints the openings and
+writes both files. If an `axi-aurora-status` device is paired with the
+transceiver, its counters are printed before and after the scan, so a
+link drop during the scan shows up. Any failure gives a non-zero exit
+code: unknown device, lane out of range, scan timeout, short data, or
+gnuplot missing.
+
+Example output. These figures come from the synthetic eye of the unit
+tests, not from hardware:
+
+```
+Device: iio:context/iio:axi-adxcvr-aurora-a (Aurora, XT: 8, EXT: 1)
+Lane 0, prescale 6, 10.3125 Gbps, DFE, BER floor 1.49e-09
+Aurora status before scan (aurora-a): channel_up=1 lane_up_mask=0x1 gt_pll_lock=1 ...
+Aurora status after scan (aurora-a): channel_up=1 lane_up_mask=0x1 gt_pll_lock=1 ...
+Error-free opening at the centre: H 0.246 UI, V 26 codes
+Extrapolated BER 1e-06: H 0.323 UI, V 46.1 codes
+Extrapolated BER 1e-09: H 0.247 UI, V 25.6 codes
+Extrapolated BER 1e-12: H 0.184 UI, V 8.7 codes
+Wrote zcu102_aurora_a_10g3125.csv
+Wrote zcu102_aurora_a_10g3125.png
+```
+
+`BASE.csv` has one line per scan point:
+
+| Column | Meaning |
+|--------|---------|
+| `horizontal_ui` | Horizontal offset in UI (-0.5 .. 0.5) |
+| `vertical_code` | Vertical offset in ES codes |
+| `vertical_mv` | Vertical offset in mV (empty unless `--mv-per-code` is given) |
+| `samples` | Bits compared at this point |
+| `errors` | Bit errors at this point |
+| `ber` | Measured BER. With no errors it is 1/samples, an upper bound |
+| `ber_extrapolated` | Dual-Dirac BER used for the contours (empty where unknown) |
+
+### Plot: BER contours and bathtub
+
+The GUI plot, saved PNGs and headless PNGs all have the same two panels:
+- **Statistical eye.** It shows the measured BER and the measured contours
+  as before. It adds BER contours at 1e-6, 1e-9 and 1e-12, extrapolated
+  below the measurement floor.
+- **Horizontal bathtub.** It is taken through vertical code 0, with the
+  measured points and the dual-Dirac fit. It shows the eye width at each
+  target BER.
+
+The extrapolation uses the Q-scale / dual-Dirac method:
+1. In every row and column, the points with errors and a BER of at most
+   1e-3 are fitted as straight lines on the Q-scale (transition density
+   0.5), one line per eye edge.
+2. The two edges are summed.
+3. Points with no errors are not used, because their BER is only an upper
+   bound.
+
+The details are in `jesd_eye_math.c`. A scan at a higher prescale lowers
+the floor and gives the fit more points.
 
 ## System Integration
 
