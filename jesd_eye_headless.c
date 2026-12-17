@@ -240,6 +240,34 @@ static int write_csv(const char *csv, const struct eye_grid *g, double mv_per_co
 	return ret;
 }
 
+static void print_gt_values(const char *name, const struct jesd_aurora_gt_value *v)
+{
+	int i;
+
+	printf("  GT %s:", name);
+	for (i = 0; i < AURORA_GT_NUM_ATTRS; i++)
+		if (v[i].present)
+			printf(" %s=%s", jesd_aurora_gt_attrs[i].attr, jesd_aurora_gt_text(&v[i]));
+	printf("\n");
+}
+
+static void print_aurora_gt(const struct jesd_aurora_dev *dev)
+{
+	static struct jesd_aurora_gt_status gt;
+	char name[16];
+	int l;
+
+	if (!jesd_aurora_read_gt(dev, &gt))
+		return;
+
+	if (gt.has_dev)
+		print_gt_values("all lanes", gt.dev);
+	for (l = 0; l < gt.num_lanes; l++) {
+		snprintf(name, sizeof(name), "lane%d", l);
+		print_gt_values(name, gt.lane[l]);
+	}
+}
+
 static void print_aurora_status(const char *when, const struct jesd_aurora_dev *dev,
 				struct jesd_aurora_status *st)
 {
@@ -257,6 +285,8 @@ static void print_aurora_status(const char *when, const struct jesd_aurora_dev *
 		printf(" %s=%s", jesd_aurora_attrs[i].attr, text);
 	}
 	printf("\n");
+
+	print_aurora_gt(dev);
 }
 
 static int capture(const struct eye_headless_opts *o, const char *basedir)

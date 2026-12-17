@@ -122,6 +122,10 @@ int num_aurora_devs;
 int eyescan_aurora_idx = -1;
 GtkWidget *aurora_frame;
 GtkWidget *aurora_value[AURORA_NUM_ATTRS];
+GtkWidget *aurora_note;		/* "GTM: no fabric eye scan, see BER" etc. */
+GtkWidget *aurora_gt_holder;	/* holds aurora_gt_grid */
+GtkWidget *aurora_gt_grid;
+const char *aurora_sysroot = "";
 GtkWidget *jesd_status_frame;
 GtkWidget *jesd_lane_frame;
 
@@ -1290,23 +1294,116 @@ static void aurora_show(gboolean show)
 	}
 }
 
+static GtkWidget *aurora_gt_label(const struct jesd_aurora_gt_value *v,
+				   enum jesd_aurora_gt_attr attr)
+{
+	GtkWidget *label = gtk_label_new(jesd_aurora_gt_text(v));
+	int ok = jesd_aurora_gt_value_ok(v, attr);
+
+	my_gtk_label_set_xalign(GTK_LABEL(label), 0);
+	gtk_label_set_selectable(GTK_LABEL(label), TRUE);
+	if (attr == AURORA_GT_EQ_CODES)
+		gtk_label_set_line_wrap(GTK_LABEL(label), TRUE);
+	if (ok >= 0)
+		set_widget_color(label, ok ? &color_green : &color_red);
+	else if (v->present && v->err)
+		set_widget_color(label, &color_orange);
+
+	return label;
+}
+
+/* Per-lane GT attributes: one row per attribute, one column per lane */
+static void aurora_update_gt(const struct jesd_aurora_gt_status *gt, int has_gt)
+{
+	GtkWidget *label;
+	char text[32];
+	int l, i, col;
+
+	if (aurora_gt_grid) {
+		gtk_widget_destroy(aurora_gt_grid);
+		aurora_gt_grid = NULL;
+	}
+
+	if (!has_gt)
+		return;
+
+	aurora_gt_grid = gtk_grid_new();
+	gtk_grid_set_column_spacing(GTK_GRID(aurora_gt_grid), 20);
+	gtk_grid_set_row_spacing(GTK_GRID(aurora_gt_grid), 4);
+
+	label = gtk_label_new(NULL);
+	gtk_label_set_markup(GTK_LABEL(label), "<b>GT</b>");
+	my_gtk_label_set_xalign(GTK_LABEL(label), 0);
+	gtk_grid_attach(GTK_GRID(aurora_gt_grid), label, 0, 0, 1, 1);
+
+	col = 1;
+	if (gt->has_dev) {
+		label = gtk_label_new("All lanes");
+		my_gtk_label_set_xalign(GTK_LABEL(label), 0);
+		gtk_grid_attach(GTK_GRID(aurora_gt_grid), label, col++, 0, 1, 1);
+	}
+	for (l = 0; l < gt->num_lanes; l++) {
+		g_snprintf(text, sizeof(text), "Lane %d", l);
+		label = gtk_label_new(text);
+		my_gtk_label_set_xalign(GTK_LABEL(label), 0);
+		gtk_grid_attach(GTK_GRID(aurora_gt_grid), label, col + l, 0, 1, 1);
+	}
+
+	for (i = 0; i < AURORA_GT_NUM_ATTRS; i++) {
+		int present = gt->dev[i].present;
+
+		for (l = 0; l < gt->num_lanes; l++)
+			present |= gt->lane[l][i].present;
+		if (!present)
+			continue;
+
+		label = gtk_label_new(jesd_aurora_gt_attrs[i].label);
+		my_gtk_label_set_xalign(GTK_LABEL(label), 0);
+		gtk_grid_attach(GTK_GRID(aurora_gt_grid), label, 0, i + 1, 1, 1);
+
+		col = 1;
+		if (gt->has_dev)
+			gtk_grid_attach(GTK_GRID(aurora_gt_grid),
+					aurora_gt_label(&gt->dev[i], i), col++, i + 1, 1, 1);
+		for (l = 0; l < gt->num_lanes; l++)
+			gtk_grid_attach(GTK_GRID(aurora_gt_grid),
+					aurora_gt_label(&gt->lane[l][i], i), col + l, i + 1, 1, 1);
+	}
+
+	gtk_container_add(GTK_CONTAINER(aurora_gt_holder), aurora_gt_grid);
+	gtk_widget_show_all(aurora_gt_grid);
+}
+
 static void aurora_update_status(int idx)
 {
+	static struct jesd_aurora_gt_status gt;
 	struct jesd_aurora_status st;
+	const char *note;
 	char text[64];
-	int i, ok;
+	int i, ok, has_gt;
 
 	g_mutex_lock(mutex);
 	jesd_aurora_read_status(&aurora_devs[idx], &st);
+	has_gt = jesd_aurora_read_gt(&aurora_devs[idx], &gt);
+	note = jesd_aurora_xcvr_note(&aurora_devs[idx], aurora_sysroot, has_gt);
 	g_mutex_unlock(mutex);
 
 	for (i = 0; i < AURORA_NUM_ATTRS; i++) {
 		jesd_aurora_format(&st, i, text, sizeof(text));
 		gtk_label_set_text(GTK_LABEL(aurora_value[i]), text);
 		ok = jesd_aurora_value_ok(&st, i);
-		if (ok >= 0)
-			set_widget_color(aurora_value[i], ok ? &color_green : &color_red);
+		/* NULL restores the theme colour for informational/N/A values */
+		set_widget_color(aurora_value[i], ok < 0 ? NULL : ok ? &color_green : &color_red);
 	}
+
+	if (note) {
+		gtk_label_set_text(GTK_LABEL(aurora_note), note);
+		gtk_widget_show(aurora_note);
+	} else {
+		gtk_widget_hide(aurora_note);
+	}
+
+	aurora_update_gt(&gt, has_gt);
 }
 
 static int aurora_selected_idx(void)
@@ -1342,7 +1439,7 @@ void aurora_clear_counters_cb(GtkButton *button, gpointer user_data)
 static void aurora_create_frame(GtkBuilder *builder)
 {
 	GtkWidget *box4 = GTK_WIDGET(gtk_builder_get_object(builder, "box4"));
-	GtkWidget *grid, *label, *align, *button;
+	GtkWidget *grid, *label, *align, *button, *vbox;
 	int i;
 
 	jesd_status_frame = GTK_WIDGET(gtk_builder_get_object(builder, "frame9"));
@@ -1379,7 +1476,22 @@ static void aurora_create_frame(GtkBuilder *builder)
 	gtk_box_pack_start(GTK_BOX(align), button, FALSE, FALSE, 0);
 	gtk_grid_attach(GTK_GRID(grid), align, 0, AURORA_NUM_ATTRS, 2, 1);
 
-	gtk_container_add(GTK_CONTAINER(aurora_frame), grid);
+	vbox = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
+	gtk_widget_set_margin_bottom(vbox, 6);
+	gtk_box_pack_start(GTK_BOX(vbox), grid, FALSE, FALSE, 0);
+
+	aurora_note = gtk_label_new(NULL);
+	my_gtk_label_set_xalign(GTK_LABEL(aurora_note), 0);
+	gtk_widget_set_margin_start(aurora_note, 12);
+	set_widget_color(aurora_note, &color_orange);
+	gtk_widget_set_no_show_all(aurora_note, TRUE);
+	gtk_box_pack_start(GTK_BOX(vbox), aurora_note, FALSE, FALSE, 0);
+
+	aurora_gt_holder = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+	gtk_widget_set_margin_start(aurora_gt_holder, 12);
+	gtk_box_pack_start(GTK_BOX(vbox), aurora_gt_holder, FALSE, FALSE, 0);
+
+	gtk_container_add(GTK_CONTAINER(aurora_frame), vbox);
 	gtk_box_pack_start(GTK_BOX(box4), aurora_frame, FALSE, TRUE, 2);
 	gtk_box_reorder_child(GTK_BOX(box4), aurora_frame, 1);
 
@@ -1739,6 +1851,7 @@ int main(int argc, char *argv[])
 			 G_CALLBACK(gtk_main_quit), NULL);
 
 	aurora_create_frame(builder);
+	aurora_sysroot = path;
 	num_aurora_devs = jesd_aurora_find_devices(path, aurora_devs);
 
 	get_devices(basedir, JESD204_RX_DRIVER_NAME, "status", jesd_core_selection);

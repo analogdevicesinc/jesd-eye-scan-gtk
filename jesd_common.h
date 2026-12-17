@@ -244,6 +244,63 @@ int jesd_aurora_value_ok(const struct jesd_aurora_status *st,
 void jesd_aurora_format(const struct jesd_aurora_status *st,
 			enum jesd_aurora_attr attr, char *buf, size_t len);
 
+/*
+ * Optional GT attributes of axi-aurora-status (GT quad register access, e.g.
+ * Versal GTM). Each one may exist per lane ("lane<N>_<attr>") and/or for the
+ * whole device ("<attr>"). Values are shown as the driver formats them.
+ */
+enum jesd_aurora_gt_attr {
+	AURORA_GT_PRBS_LOCKED,
+	AURORA_GT_PRBS_ERRORS,
+	AURORA_GT_PRBS_CYCLES,
+	AURORA_GT_PRBS_BER,
+	AURORA_GT_LOOPBACK,
+	AURORA_GT_PRBS_SELECT,
+	AURORA_GT_EQ_CODES,
+	AURORA_GT_NUM_ATTRS
+};
+
+#define AURORA_GT_MAX_LANES	16
+#define AURORA_GT_VAL_SIZE	192
+
+extern const struct jesd_aurora_attr_desc jesd_aurora_gt_attrs[AURORA_GT_NUM_ATTRS];
+
+/* Message shown for a status device that has GT attributes but no xcvr */
+#define AURORA_GTM_NOTE		"GTM: no fabric eye scan, see BER"
+
+struct jesd_aurora_gt_value {
+	int present;			/* the attribute exists */
+	int err;			/* 0, or the negative errno of the read */
+	char text[AURORA_GT_VAL_SIZE];
+};
+
+struct jesd_aurora_gt_status {
+	int num_lanes;			/* lanes with at least one laneN_ attribute */
+	int has_dev;			/* at least one device-wide attribute */
+	struct jesd_aurora_gt_value dev[AURORA_GT_NUM_ATTRS];
+	struct jesd_aurora_gt_value lane[AURORA_GT_MAX_LANES][AURORA_GT_NUM_ATTRS];
+};
+
+/* Returns 1 when any GT attribute was found, 0 otherwise */
+int jesd_aurora_read_gt(const struct jesd_aurora_dev *dev,
+			struct jesd_aurora_gt_status *gt);
+/* Display text of one value: the value, "settling", "n/a" or "error <n>" */
+const char *jesd_aurora_gt_text(const struct jesd_aurora_gt_value *v);
+/* 1 expected, 0 not, -1 informational (same convention as above) */
+int jesd_aurora_gt_value_ok(const struct jesd_aurora_gt_value *v,
+			    enum jesd_aurora_gt_attr attr);
+/*
+ * 1 when xcvr_label names an eye scan transceiver that exists: in the libiio
+ * context, or under <sysroot>/sys/bus/platform/drivers/axi_adxcvr*.
+ */
+int jesd_aurora_has_xcvr(const struct jesd_aurora_dev *dev, const char *sysroot);
+/*
+ * Note to show for a status device without an eye scan transceiver:
+ * AURORA_GTM_NOTE when it has GT attributes, NULL when it has a transceiver.
+ */
+const char *jesd_aurora_xcvr_note(const struct jesd_aurora_dev *dev,
+				  const char *sysroot, int has_gt);
+
 /* Global context management */
 extern struct jesd_iio_context *g_jesd_iio_ctx;
 

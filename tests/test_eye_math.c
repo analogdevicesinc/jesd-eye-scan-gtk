@@ -539,7 +539,7 @@ static int make_fake_sysfs(const char *root)
 	char dev[PATH_MAX / 2], drv[PATH_MAX / 2], iio[PATH_MAX / 2];
 	char link[PATH_MAX], tmp[PATH_MAX];
 	unsigned long long *raw = syn_eye();
-	int ret = 0;
+	int ret = 0, lane;
 
 	if (!raw)
 		return 1;
@@ -581,9 +581,108 @@ static int make_fake_sysfs(const char *root)
 	ret |= WRITE_STR(iio, "payload_enable", "1\n");
 	ret |= WRITE_STR(iio, "clear_counters", "");
 
+	/*
+	 * A GTM link (Versal): status device with GT quad attributes and no
+	 * transceiver, so no xcvr_label and no eye scan.
+	 */
+	snprintf(iio, sizeof(iio), "%s/sys/bus/iio/devices/iio:device4", root);
+	ret |= mkdirs(iio);
+	ret |= WRITE_STR(iio, "name", "axi-aurora-status\n");
+	ret |= WRITE_STR(iio, "label", "aurora-gtm\n");
+	ret |= WRITE_STR(iio, "channel_up", "1\n");
+	ret |= WRITE_STR(iio, "lane_up_mask", "15\n");
+	ret |= WRITE_STR(iio, "num_lanes", "4\n");
+	ret |= WRITE_STR(iio, "soft_errors", "0\n");
+	for (lane = 0; lane < 4; lane++) {
+		char attr[64], val[64];
+
+#define WRITE_LANE(name, fmt, ...) do { \
+		snprintf(attr, sizeof(attr), "lane%d_" name, lane); \
+		snprintf(val, sizeof(val), fmt "\n", __VA_ARGS__); \
+		ret |= WRITE_STR(iio, attr, val); \
+	} while (0)
+
+		WRITE_LANE("gt_prbs_locked", "%d", lane != 3);
+		WRITE_LANE("gt_prbs_errors", "%d", lane == 2 ? 17 : 0);
+		WRITE_LANE("gt_prbs_cycles", "%llu", 12345678901234ULL);
+		WRITE_LANE("gt_prbs_ber", "%e", lane == 2 ? 1.377e-13 : 0.0);
+		WRITE_LANE("gt_loopback", "%d", 0);
+		WRITE_LANE("gt_prbs_select", "%d", 5);
+		WRITE_LANE("gt_eq_codes", "%s", "0x0012 0x0034 0x0056");
+#undef WRITE_LANE
+	}
+
 	free(raw);
 
 	return ret ? 1 : 0;
+}
+
+/* Aurora status and GT attributes read back from the fake sysfs tree */
+static void test_aurora_sysfs(void)
+{
+	static struct jesd_aurora_gt_status gt;
+	struct jesd_aurora_dev devs[MAX_DEVICES];
+	struct jesd_aurora_gt_value v;
+	struct jesd_aurora_status st;
+	const char *root = "fake_sysfs_unit";
+	int n, a = -1, m = -1, i;
+
+	CHECK(make_fake_sysfs(root) == 0);
+	n = jesd_aurora_find_devices(root, devs);
+	CHECK(n == 2);
+	for (i = 0; i < n; i++) {
+		if (!strcmp(devs[i].name, "aurora-a"))
+			a = i;
+		if (!strcmp(devs[i].name, "aurora-gtm"))
+			m = i;
+	}
+	CHECK(a >= 0 && m >= 0);
+	if (a < 0 || m < 0)
+		return;
+
+	/* GTH link: paired with its transceiver, no GT attributes */
+	CHECK(!strcmp(devs[a].xcvr_label, "axi-adxcvr-aurora-a"));
+	CHECK(jesd_aurora_has_xcvr(&devs[a], root) == 1);
+	CHECK(jesd_aurora_read_gt(&devs[a], &gt) == 0);
+	CHECK(jesd_aurora_xcvr_note(&devs[a], root, 0) == NULL);
+	CHECK(jesd_aurora_read_status(&devs[a], &st) == 0);
+	CHECK(st.val[AURORA_PAYLOAD_WORDS] == 123456789012ULL);
+
+	/* GTM link: no transceiver, per-lane GT attributes */
+	CHECK(devs[m].xcvr_label[0] == '\0');
+	CHECK(jesd_aurora_has_xcvr(&devs[m], root) == 0);
+	CHECK(jesd_aurora_read_gt(&devs[m], &gt) == 1);
+	CHECK(!strcmp(jesd_aurora_xcvr_note(&devs[m], root, 1), AURORA_GTM_NOTE));
+	CHECK(!strcmp(AURORA_GTM_NOTE, "GTM: no fabric eye scan, see BER"));
+	CHECK(gt.num_lanes == 4);
+	CHECK(gt.has_dev == 0);
+	for (i = 0; i < AURORA_GT_NUM_ATTRS; i++)
+		CHECK(gt.lane[0][i].present && !gt.lane[0][i].err);
+	CHECK(!strcmp(jesd_aurora_gt_text(&gt.lane[2][AURORA_GT_PRBS_ERRORS]), "17"));
+	CHECK(!strcmp(jesd_aurora_gt_text(&gt.lane[2][AURORA_GT_PRBS_BER]), "1.377000e-13"));
+	CHECK(!strcmp(jesd_aurora_gt_text(&gt.lane[1][AURORA_GT_PRBS_CYCLES]), "12345678901234"));
+	CHECK(!strcmp(jesd_aurora_gt_text(&gt.lane[0][AURORA_GT_EQ_CODES]), "0x0012 0x0034 0x0056"));
+	CHECK(jesd_aurora_gt_value_ok(&gt.lane[2][AURORA_GT_PRBS_ERRORS], AURORA_GT_PRBS_ERRORS) == 0);
+	CHECK(jesd_aurora_gt_value_ok(&gt.lane[1][AURORA_GT_PRBS_ERRORS], AURORA_GT_PRBS_ERRORS) == 1);
+	CHECK(jesd_aurora_gt_value_ok(&gt.lane[3][AURORA_GT_PRBS_LOCKED], AURORA_GT_PRBS_LOCKED) == 0);
+	CHECK(jesd_aurora_gt_value_ok(&gt.lane[0][AURORA_GT_PRBS_LOCKED], AURORA_GT_PRBS_LOCKED) == 1);
+	CHECK(jesd_aurora_gt_value_ok(&gt.lane[0][AURORA_GT_PRBS_BER], AURORA_GT_PRBS_BER) == -1);
+	CHECK(!gt.lane[4][0].present);
+
+	/* Status device without xcvr and without GT attributes */
+	CHECK(!strcmp(jesd_aurora_xcvr_note(&devs[m], root, 0), "No eye scan transceiver paired"));
+
+	/* Read errors from the driver */
+	memset(&v, 0, sizeof(v));
+	CHECK(!strcmp(jesd_aurora_gt_text(&v), "-"));
+	v.present = 1;
+	v.err = -EAGAIN;
+	CHECK(!strcmp(jesd_aurora_gt_text(&v), "settling"));
+	CHECK(jesd_aurora_gt_value_ok(&v, AURORA_GT_PRBS_LOCKED) == -1);
+	v.err = -EOPNOTSUPP;
+	CHECK(!strcmp(jesd_aurora_gt_text(&v), "n/a"));
+	v.err = -EIO;
+	CHECK(!strcmp(jesd_aurora_gt_text(&v), "error -5"));
 }
 
 int main(int argc, char *argv[])
@@ -598,6 +697,7 @@ int main(int argc, char *argv[])
 	test_synthetic_eye();
 	test_closed_eye();
 	test_aurora();
+	test_aurora_sysfs();
 
 	if (failures) {
 		fprintf(stderr, "%d check(s) failed\n", failures);

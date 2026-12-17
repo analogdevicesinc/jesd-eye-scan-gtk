@@ -1153,7 +1153,11 @@ int jesd_aurora_find_for_xcvr(const struct jesd_aurora_dev *devs, int num,
 		/* sysfs: platform device name and DT label of the transceiver */
 		const char *base = strrchr(xcvr_path, '/');
 
-		snprintf(ids[nids++], sizeof(ids[0]), "%s", base ? base + 1 : xcvr_path);
+		const char *id = base ? base + 1 : xcvr_path;
+		size_t len = strnlen(id, sizeof(ids[0]) - 1);
+
+		memcpy(ids[nids], id, len);
+		ids[nids++][len] = '\0';
 		if (!sysfs_read_str(xcvr_path, "of_node/label", ids[nids], sizeof(ids[0])))
 			nids++;
 		if (!sysfs_read_str(xcvr_path, "label", ids[nids], sizeof(ids[0])))
@@ -1225,4 +1229,161 @@ void jesd_aurora_format(const struct jesd_aurora_status *st,
 		snprintf(buf, len, "0x%llx", st->val[attr]);
 	else
 		snprintf(buf, len, "%llu", st->val[attr]);
+}
+
+const struct jesd_aurora_attr_desc jesd_aurora_gt_attrs[AURORA_GT_NUM_ATTRS] = {
+	[AURORA_GT_PRBS_LOCKED]	= { "gt_prbs_locked",	"GT PRBS locked" },
+	[AURORA_GT_PRBS_ERRORS]	= { "gt_prbs_errors",	"GT PRBS errors" },
+	[AURORA_GT_PRBS_CYCLES]	= { "gt_prbs_cycles",	"GT PRBS cycles" },
+	[AURORA_GT_PRBS_BER]	= { "gt_prbs_ber",	"GT PRBS BER" },
+	[AURORA_GT_LOOPBACK]	= { "gt_loopback",	"GT loopback" },
+	[AURORA_GT_PRBS_SELECT]	= { "gt_prbs_select",	"GT PRBS select" },
+	[AURORA_GT_EQ_CODES]	= { "gt_eq_codes",	"GT EQ codes" },
+};
+
+static int jesd_aurora_attr_exists(const struct jesd_aurora_dev *dev, const char *attr)
+{
+	char path[PATH_MAX];
+
+	if (dev->iio_dev) {
+#ifdef USE_LIBIIO
+		return iio_device_find_attr(dev->iio_dev, attr) != NULL;
+#else
+		return 0;
+#endif
+	}
+
+	if (snprintf(path, sizeof(path), "%s/%s", dev->path, attr) >= (int)sizeof(path))
+		return 0;
+
+	return access(path, F_OK) == 0;
+}
+
+static void jesd_aurora_read_gt_value(const struct jesd_aurora_dev *dev,
+				      const char *attr, struct jesd_aurora_gt_value *v)
+{
+	memset(v, 0, sizeof(*v));
+
+	if (!jesd_aurora_attr_exists(dev, attr))
+		return;
+
+	v->present = 1;
+	v->err = jesd_aurora_read_attr(dev, attr, v->text, sizeof(v->text));
+	if (v->err > 0)
+		v->err = 0;
+	if (v->err)
+		v->text[0] = '\0';
+}
+
+int jesd_aurora_read_gt(const struct jesd_aurora_dev *dev,
+			struct jesd_aurora_gt_status *gt)
+{
+	char attr[64];
+	int l, i, found;
+
+	memset(gt, 0, sizeof(*gt));
+
+	for (i = 0; i < AURORA_GT_NUM_ATTRS; i++) {
+		jesd_aurora_read_gt_value(dev, jesd_aurora_gt_attrs[i].attr, &gt->dev[i]);
+		gt->has_dev |= gt->dev[i].present;
+	}
+
+	for (l = 0; l < AURORA_GT_MAX_LANES; l++) {
+		for (i = 0, found = 0; i < AURORA_GT_NUM_ATTRS; i++) {
+			snprintf(attr, sizeof(attr), "lane%d_%s", l, jesd_aurora_gt_attrs[i].attr);
+			jesd_aurora_read_gt_value(dev, attr, &gt->lane[l][i]);
+			found |= gt->lane[l][i].present;
+		}
+		if (found)
+			gt->num_lanes = l + 1;
+	}
+
+	return gt->has_dev || gt->num_lanes;
+}
+
+const char *jesd_aurora_gt_text(const struct jesd_aurora_gt_value *v)
+{
+	static char buf[32];
+
+	if (!v->present)
+		return "-";
+
+	switch (v->err) {
+	case 0:
+		return v->text;
+	case -EAGAIN:
+		/* The driver waits for the GT to settle after a reset */
+		return "settling";
+	case -EOPNOTSUPP:
+		return "n/a";
+	default:
+		snprintf(buf, sizeof(buf), "error %d", v->err);
+		return buf;
+	}
+}
+
+int jesd_aurora_gt_value_ok(const struct jesd_aurora_gt_value *v,
+			    enum jesd_aurora_gt_attr attr)
+{
+	char *end;
+	unsigned long long n;
+
+	if (!v->present || v->err)
+		return -1;
+
+	switch (attr) {
+	case AURORA_GT_PRBS_LOCKED:
+	case AURORA_GT_PRBS_ERRORS:
+		n = strtoull(v->text, &end, 0);
+		if (end == v->text)
+			return -1;
+		return attr == AURORA_GT_PRBS_LOCKED ? n == 1 : n == 0;
+	default:
+		return -1;
+	}
+}
+
+int jesd_aurora_has_xcvr(const struct jesd_aurora_dev *dev, const char *sysroot)
+{
+	static const char *const drivers[] = { XCVR_DRIVER_NAME, XCVR_NEW_DRIVER_NAME };
+	char devs[MAX_DEVICES][PATH_MAX];
+	char basedir[PATH_MAX], path[PATH_MAX];
+	unsigned d;
+	int i, n;
+
+	if (!dev->xcvr_label[0])
+		return 0;
+
+	if (g_jesd_iio_ctx) {
+		/* devs[] entries are "iio:<label or name>" */
+		n = jesd_iio_find_xcvr_devices(g_jesd_iio_ctx, devs);
+		for (i = 0; i < n; i++)
+			if (!strcmp(devs[i] + strlen("iio:"), dev->xcvr_label))
+				return 1;
+		return 0;
+	}
+
+	snprintf(basedir, sizeof(basedir), "%s/sys/bus/platform/drivers",
+		 sysroot ? sysroot : "");
+	for (d = 0; d < ARRAY_SIZE(drivers); d++) {
+		n = jesd_find_devices(basedir, drivers[d], "eyescan_info", devs, 0);
+		for (i = 0; i < n; i++) {
+			if (snprintf(path, sizeof(path), "%s/%s", basedir, devs[i]) >=
+			    (int)sizeof(path))
+				continue;
+			if (jesd_aurora_find_for_xcvr(dev, 1, path) == 0)
+				return 1;
+		}
+	}
+
+	return 0;
+}
+
+const char *jesd_aurora_xcvr_note(const struct jesd_aurora_dev *dev,
+				  const char *sysroot, int has_gt)
+{
+	if (jesd_aurora_has_xcvr(dev, sysroot))
+		return NULL;
+
+	return has_gt ? AURORA_GTM_NOTE : "No eye scan transceiver paired";
 }

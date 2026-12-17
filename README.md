@@ -265,6 +265,23 @@ Other transceiver types, or a missing `XT`/`VR`, stay in codes.
 `jesd_status -u ip:192.168.2.1` lists the same status devices after the
 JESD204 cores. Press `c` to clear the counters of the selected one.
 
+**GT attributes and GTM links.** When the status device also has GT quad
+access (Versal GTM, `adi,gt-type = "gtm"`), the Aurora status page shows a
+**GT** table, and `jesd_status` shows a `(GT STATUS)` window. They contain
+one column per lane (`lane<N>_` attributes) and an "All lanes" column for
+device-wide attributes:
+- `gt_prbs_locked`, `gt_prbs_errors`, `gt_prbs_cycles`, `gt_prbs_ber`
+- `gt_loopback`, `gt_prbs_select`
+- `gt_eq_codes`
+
+Only the attributes the driver exposes are listed. A value the driver
+cannot read yet (`-EAGAIN` while the GT settles after a reset) shows as
+`settling`, and one it does not support shows as `n/a`. GTM has no
+statistical eye scan reachable from fabric, so a status device with GT
+attributes and no paired transceiver shows **"GTM: no fabric eye scan, see
+BER"**. Use the GT PRBS BER as the margin figure for these links. The
+headless capture prints the same GT values with the Aurora status.
+
 ### Headless capture
 
 `--out` captures one lane without a display, for CI and rate sweeps:

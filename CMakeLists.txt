@@ -156,6 +156,18 @@ if(BUILD_TESTS)
                              ${CMAKE_CURRENT_BINARY_DIR}/headless_fake_sysfs)
         endif()
     endif()
+
+    if(USE_JESD_STATUS)
+        # Aurora GTM status rendering in a pseudo terminal
+        find_program(SCRIPT_EXECUTABLE script)
+        find_program(TIMEOUT_EXECUTABLE timeout)
+        if(SCRIPT_EXECUTABLE AND TIMEOUT_EXECUTABLE)
+            add_test(NAME jesd_status_gtm
+                     COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/tests/jesd_status_gtm.sh
+                             $<TARGET_FILE:test_eye_math> $<TARGET_FILE:jesd_status>
+                             ${CMAKE_CURRENT_BINARY_DIR}/jesd_status_gtm)
+        endif()
+    endif()
 endif()
 
 # Set default install prefix to match Makefile
