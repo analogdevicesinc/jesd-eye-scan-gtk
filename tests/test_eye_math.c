@@ -114,6 +114,7 @@ static void syn_info(struct jesd204b_xcvr_eyescan_info *info)
 	info->lane_rate = 10312500;
 	info->xcvr_type = 8;
 	info->ext_link_owner = 1;
+	info->vs_range = 0;
 }
 
 static void test_parse(void)
@@ -131,6 +132,8 @@ static void test_parse(void)
 	CHECK(info.lane_rate == 10312500);
 	CHECK(info.xcvr_type == -1);
 	CHECK(info.ext_link_owner == -1);
+	CHECK(info.vs_range == -1);
+	CHECK(eye_mv_per_code(&info) == 0);
 
 	CHECK(eyescan_info_parse("x33,y255 CDRDW: 40 LPM: 1 NL: 1 LR: 6250000 XT: 8 EXT: 1\n",
 				 &info) == 0);
@@ -140,6 +143,17 @@ static void test_parse(void)
 	CHECK(info.lane_rate == 6250000);
 	CHECK(info.xcvr_type == 8);
 	CHECK(info.ext_link_owner == 1);
+	/* v1 form: no VR, so no vertical scale */
+	CHECK(info.vs_range == -1);
+	CHECK(eye_mv_per_code(&info) == 0);
+
+	/* v2 form */
+	CHECK(eyescan_info_parse("x65,y255 CDRDW: 40 LPM: 0 NL: 1 LR: 10312500 XT: 8 EXT: 1 VR: 2\n",
+				 &info) == 0);
+	CHECK(info.lane_rate == 10312500);
+	CHECK(info.xcvr_type == 8);
+	CHECK(info.ext_link_owner == 1);
+	CHECK(info.vs_range == 2);
 
 	CHECK(eyescan_info_parse("x65,y255 CDRDW: 40 LPM: 0 NL: 2 LR: 12500000 XT: 5 EXT: 0",
 				 &info) == 0);
@@ -155,6 +169,41 @@ static void test_parse(void)
 	CHECK(info.ext_link_owner == 1);
 
 	CHECK(eyescan_info_parse("x65,y255 CDRDW: 40 LPM: 0", &info) == -EINVAL);
+}
+
+static void test_mv_per_code(void)
+{
+	/* UG576 (GTH) and UG578 (GTY) RX_EYESCAN_VS_RANGE scale factors */
+	static const struct {
+		int xt, vr;
+		double mv;
+	} t[] = {
+		{ 8, 0, 1.5 }, { 8, 1, 1.8 }, { 8, 2, 2.2 }, { 8, 3, 2.8 },	/* GTHE4 */
+		{ 5, 0, 1.5 }, { 5, 3, 2.8 },					/* GTHE3 */
+		{ 9, 0, 1.6 }, { 9, 1, 2.0 }, { 9, 2, 2.4 }, { 9, 3, 3.3 },	/* GTYE4 */
+		{ 6, 3, 3.3 },							/* GTYE3 */
+		{ 2, 0, 0 },	/* GTXE2: no range attribute, stays in codes */
+		{ 13, 0, 0 },	/* GTME5: no fabric eye scan */
+		{ -1, 0, 0 },	/* XT not reported */
+		{ 8, -1, 0 },	/* VR not reported */
+		{ 8, 4, 0 },	/* VR out of range */
+	};
+	struct jesd204b_xcvr_eyescan_info info;
+	unsigned i;
+
+	memset(&info, 0, sizeof(info));
+	for (i = 0; i < ARRAY_SIZE(t); i++) {
+		info.xcvr_type = t[i].xt;
+		info.vs_range = t[i].vr;
+		CHECK_NEAR(eye_mv_per_code(&info), t[i].mv, 1e-12);
+	}
+
+	CHECK(eyescan_info_parse("x65,y255 CDRDW: 40 LPM: 1 NL: 1 LR: 25781250 XT: 9 EXT: 1 VR: 3",
+				 &info) == 0);
+	CHECK_NEAR(eye_mv_per_code(&info), 3.3, 1e-12);
+	CHECK(eyescan_info_parse("x65,y255 CDRDW: 40 LPM: 1 NL: 1 LR: 25781250 XT: 9 EXT: 1",
+				 &info) == 0);
+	CHECK(eye_mv_per_code(&info) == 0);
 	CHECK(eyescan_info_parse("garbage", &info) == -EINVAL);
 	CHECK(eyescan_info_parse("", &info) == -EINVAL);
 }
@@ -506,7 +555,7 @@ static int make_fake_sysfs(const char *root)
 	ret |= symlink("../../../../devices/platform/84a60000.axi-adxcvr", link);
 
 	ret |= WRITE_STR(dev, "eyescan_info",
-			 "x65,y255 CDRDW: 40 LPM: 0 NL: 1 LR: 10312500 XT: 8 EXT: 1\n");
+			 "x65,y255 CDRDW: 40 LPM: 0 NL: 1 LR: 10312500 XT: 8 EXT: 1 VR: 0\n");
 	ret |= WRITE_STR(dev, "enable", "-1\n");
 	ret |= WRITE_STR(dev, "prescale", "0\n");
 	ret |= write_file(dev, "eye_data", raw, SYN_HSIZE * SYN_VSIZE * sizeof(*raw));
@@ -543,6 +592,7 @@ int main(int argc, char *argv[])
 		return make_fake_sysfs(argv[2]);
 
 	test_parse();
+	test_mv_per_code();
 	test_qscale();
 	test_decode();
 	test_synthetic_eye();

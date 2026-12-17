@@ -216,7 +216,7 @@ scan, PRBS and loopback.
   enables it from the synthesis bit, or from the DT property
   `adi,external-link-owner`, and `adi,lane-rate-khz` is required. In this
   mode the driver never resets or retunes the GT, and `eyescan_info` ends
-  with `XT: <type> EXT: 1`. Give the transceiver a DT `label` that contains
+  with `XT: <type> EXT: 1 VR: <range>`. Give the transceiver a DT `label` that contains
   `axi-adxcvr`, for example `axi-adxcvr-aurora-a`, so the tools find it
   over libiio.
 - **Linux, link status**: the `axi-aurora-status` driver. Point its
@@ -229,7 +229,19 @@ scan, PRBS and loopback.
 A transceiver is treated as Aurora when its `eyescan_info` reports
 `EXT: 1`, or when the `xcvr_label` of an `axi-aurora-status` device names
 it (its IIO label, DT label or platform device name). Older drivers that
-print `eyescan_info` without `XT`/`EXT` keep working.
+print `eyescan_info` without `XT`/`EXT`/`VR` keep working.
+
+When `eyescan_info` reports both `XT` and `VR` (the programmed
+`RX_EYESCAN_VS_RANGE`), vertical codes are converted to mV:
+
+| VR | GTH (GTHE3, GTHE4), UG576 | GTY (GTYE3, GTYE4), UG578 |
+|----|------|------|
+| 0 | 1.5 mV/code | 1.6 mV/code |
+| 1 | 1.8 mV/code | 2.0 mV/code |
+| 2 | 2.2 mV/code | 2.4 mV/code |
+| 3 | 2.8 mV/code | 3.3 mV/code |
+
+Other transceiver types, or a missing `XT`/`VR`, stay in codes.
 
 ### GUI
 
@@ -268,7 +280,7 @@ JESD204 cores. Press `c` to clear the counters of the selected one.
 | `--device LABEL` | Transceiver label (libiio), platform device or DT label (sysfs). Optional when there is only one |
 | `--lane N` | Lane to scan (default 0) |
 | `--prescale P` | ES prescale 0..31 (default 0). Each step doubles the samples per point and halves the BER floor |
-| `--mv-per-code MV` | Vertical scale, used to fill the `vertical_mv` column |
+| `--mv-per-code MV` | Vertical scale for the `vertical_mv` column. Overrides the scale derived from `XT`/`VR` |
 | `--timeout S` | Scan timeout in seconds (default 600, 0 for none) |
 | `--out BASE` | Write `BASE.csv` and `BASE.png` |
 
@@ -286,12 +298,13 @@ tests, not from hardware:
 ```
 Device: iio:context/iio:axi-adxcvr-aurora-a (Aurora, XT: 8, EXT: 1)
 Lane 0, prescale 6, 10.3125 Gbps, DFE, BER floor 1.49e-09
+Vertical scale: 1.500 mV/code (XT 8, VR 0)
 Aurora status before scan (aurora-a): channel_up=1 lane_up_mask=0x1 gt_pll_lock=1 ...
 Aurora status after scan (aurora-a): channel_up=1 lane_up_mask=0x1 gt_pll_lock=1 ...
 Error-free opening at the centre: H 0.246 UI, V 26 codes
-Extrapolated BER 1e-06: H 0.323 UI, V 46.1 codes
-Extrapolated BER 1e-09: H 0.247 UI, V 25.6 codes
-Extrapolated BER 1e-12: H 0.184 UI, V 8.7 codes
+Extrapolated BER 1e-06: H 0.323 UI, V 46.1 codes (69.2 mV)
+Extrapolated BER 1e-09: H 0.247 UI, V 25.6 codes (38.5 mV)
+Extrapolated BER 1e-12: H 0.184 UI, V 8.7 codes (13.0 mV)
 Wrote zcu102_aurora_a_10g3125.csv
 Wrote zcu102_aurora_a_10g3125.png
 ```
@@ -302,7 +315,7 @@ Wrote zcu102_aurora_a_10g3125.png
 |--------|---------|
 | `horizontal_ui` | Horizontal offset in UI (-0.5 .. 0.5) |
 | `vertical_code` | Vertical offset in ES codes |
-| `vertical_mv` | Vertical offset in mV (empty unless `--mv-per-code` is given) |
+| `vertical_mv` | Vertical offset in mV (empty when the scale is unknown, see above) |
 | `samples` | Bits compared at this point |
 | `errors` | Bit errors at this point |
 | `ber` | Measured BER. With no errors it is 1/samples, an upper bound |

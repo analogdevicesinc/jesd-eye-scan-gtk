@@ -36,13 +36,21 @@
 extern const double eye_target_ber[EYE_NUM_TARGETS];
 
 /*
- * Parse an eyescan_info string. Both forms are accepted:
+ * Parse an eyescan_info string. All forms are accepted:
  *   "x%d,y%d CDRDW: %llu LPM: %d NL: %d LR: %lu"
  *   "x%d,y%d CDRDW: %llu LPM: %d NL: %d LR: %lu XT: %u EXT: %u"
- * xcvr_type and ext_link_owner are set to -1 when the fields are absent.
+ *   "x%d,y%d CDRDW: %llu LPM: %d NL: %d LR: %lu XT: %u EXT: %u VR: %u"
+ * xcvr_type, ext_link_owner and vs_range are set to -1 when absent.
  * gt_interface_path is left untouched. Returns 0 or -EINVAL.
  */
 int eyescan_info_parse(const char *buf, struct jesd204b_xcvr_eyescan_info *info);
+
+/*
+ * Vertical scale in mV per ES code, from the transceiver type (XT) and the
+ * programmed RX_EYESCAN_VS_RANGE (VR). Returns 0 when either is not reported
+ * or not known, so the vertical axis stays in codes.
+ */
+double eye_mv_per_code(const struct jesd204b_xcvr_eyescan_info *info);
 
 /* Size in bytes of one raw eye_data word (4 in LPM mode, 8 in DFE mode). */
 size_t eye_word_size(const struct jesd204b_xcvr_eyescan_info *info);

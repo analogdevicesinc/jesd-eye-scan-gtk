@@ -269,6 +269,7 @@ static int capture(const struct eye_headless_opts *o, const char *basedir)
 	struct eye_grid g;
 	char file[PATH_MAX], val[32];
 	int ret, k, num_aurora, aurora_idx = -1;
+	double mv_per_code;
 	void *raw;
 
 	memset(&info, 0, sizeof(info));
@@ -302,6 +303,16 @@ static int capture(const struct eye_headless_opts *o, const char *basedir)
 	printf("Lane %d, prescale %d, %.4f Gbps, %s, BER floor %.2e\n", o->lane,
 	       o->prescale, (double)info.lane_rate / 1000000, info.lpm ? "LPM" : "DFE",
 	       eye_calc_ber(&info, 0xFFFF0000FFFF0000ULL, o->prescale));
+
+	/* --mv-per-code overrides the scale derived from XT and VR */
+	mv_per_code = o->mv_per_code > 0 ? o->mv_per_code : eye_mv_per_code(&info);
+	if (o->mv_per_code > 0)
+		printf("Vertical scale: %.3f mV/code (--mv-per-code)\n", mv_per_code);
+	else if (mv_per_code > 0)
+		printf("Vertical scale: %.3f mV/code (XT %d, VR %d)\n", mv_per_code,
+		       info.xcvr_type, info.vs_range);
+	else
+		printf("Vertical scale: unknown, vertical_mv left empty\n");
 
 	if (aurora_idx >= 0)
 		print_aurora_status("before scan", &aurora[aurora_idx], &before);
@@ -358,13 +369,13 @@ static int capture(const struct eye_headless_opts *o, const char *basedir)
 			printf(", V n/a");
 		else
 			printf(", V %.1f codes", s.height_codes[k]);
-		if (!isnan(s.height_codes[k]) && o->mv_per_code > 0)
-			printf(" (%.1f mV)", s.height_codes[k] * o->mv_per_code);
+		if (!isnan(s.height_codes[k]) && mv_per_code > 0)
+			printf(" (%.1f mV)", s.height_codes[k] * mv_per_code);
 		printf("\n");
 	}
 
 	snprintf(file, sizeof(file), "%s.csv", o->out);
-	ret = write_csv(file, &g, o->mv_per_code);
+	ret = write_csv(file, &g, mv_per_code);
 	if (!ret) {
 		printf("Wrote %s\n", file);
 

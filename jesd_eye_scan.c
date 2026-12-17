@@ -392,7 +392,11 @@ int plot(struct jesd204b_xcvr_eyescan_info *info, char *file, unsigned lane,
 	eye_grid_summary(&g, &s);
 
 	print_output_sys(stdout, "   H: %.3f (UI)\n", s.open_h_ui);
-	print_output_sys(stdout, "   V: %d (CODES)\n", s.open_v_codes);
+	if (eye_mv_per_code(info) > 0)
+		print_output_sys(stdout, "   V: %d (CODES) %.1f (mV)\n", s.open_v_codes,
+				 s.open_v_codes * eye_mv_per_code(info));
+	else
+		print_output_sys(stdout, "   V: %d (CODES)\n", s.open_v_codes);
 	print_output_sys(stdout, "Extrapolated (dual-Dirac):\n");
 	for (k = 0; k < EYE_NUM_TARGETS; k++) {
 		if (isnan(s.width_ui[k]))

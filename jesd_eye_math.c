@@ -81,6 +81,7 @@ int eyescan_info_parse(const char *buf, struct jesd204b_xcvr_eyescan_info *info)
 	info->lane_rate = lane_rate;
 	info->xcvr_type = -1;
 	info->ext_link_owner = -1;
+	info->vs_range = -1;
 
 	/* Optional fields. The leading space keeps " XT:" from matching "EXT:". */
 	p = strstr(buf, " XT:");
@@ -91,7 +92,46 @@ int eyescan_info_parse(const char *buf, struct jesd204b_xcvr_eyescan_info *info)
 	if (p && sscanf(p, " EXT: %u", &val) == 1)
 		info->ext_link_owner = val;
 
+	p = strstr(buf, " VR:");
+	if (p && sscanf(p, " VR: %u", &val) == 1)
+		info->vs_range = val;
+
 	return 0;
+}
+
+/* XCVR_TYPE values (HDL adi_xilinx_device_info_enc.tcl, Linux xilinx_transceiver.h) */
+#define EYE_XT_GTHE3	5
+#define EYE_XT_GTYE3	6
+#define EYE_XT_GTHE4	8
+#define EYE_XT_GTYE4	9
+
+double eye_mv_per_code(const struct jesd204b_xcvr_eyescan_info *info)
+{
+	/*
+	 * RX_EYESCAN_VS_RANGE scale factor, "Sets scale factor for eye scan":
+	 * - GTH (GTHE3, GTHE4): UG576 (v1.7.1), RX Margin Analysis attributes:
+	 *   00: 1.5, 01: 1.8, 10: 2.2, 11: 2.8 mV/count
+	 * - GTY (GTYE3, GTYE4): UG578 (v1.4), RX Margin Analysis attributes:
+	 *   00: 1.6, 01: 2.0, 10: 2.4, 11: 3.3 mV/count
+	 * Other transceivers (GTXE2 uses ES_VERT_OFFSET without a range) are
+	 * left in codes.
+	 */
+	static const double gth_mv[4] = { 1.5, 1.8, 2.2, 2.8 };
+	static const double gty_mv[4] = { 1.6, 2.0, 2.4, 3.3 };
+
+	if (info->vs_range < 0 || info->vs_range > 3)
+		return 0;
+
+	switch (info->xcvr_type) {
+	case EYE_XT_GTHE3:
+	case EYE_XT_GTHE4:
+		return gth_mv[info->vs_range];
+	case EYE_XT_GTYE3:
+	case EYE_XT_GTYE4:
+		return gty_mv[info->vs_range];
+	default:
+		return 0;
+	}
 }
 
 size_t eye_word_size(const struct jesd204b_xcvr_eyescan_info *info)
@@ -714,7 +754,11 @@ void eye_gnuplot_emit(FILE *gp, const struct eye_grid *g,
 	fprintf(gp, "set label 'MASK' at 0,0 center front tc rgb 'white'\n");
 	fprintf(gp, "set label 'Eye-Opening:' at -0.48,-90 front\n");
 	fprintf(gp, "set label 'H: %.3f (UI)' at -0.48,-105 front\n", s.open_h_ui);
-	fprintf(gp, "set label 'V: %d (CODES)' at -0.48,-120 front\n", s.open_v_codes);
+	if (eye_mv_per_code(info) > 0)
+		fprintf(gp, "set label 'V: %d (CODES) %.1f (mV)' at -0.48,-120 front\n",
+			s.open_v_codes, s.open_v_codes * eye_mv_per_code(info));
+	else
+		fprintf(gp, "set label 'V: %d (CODES)' at -0.48,-120 front\n", s.open_v_codes);
 
 	fprintf(gp, "splot '-' using 2:1:(log10($3)) with pm3d title ' '");
 	for (k = 0; k < EYE_NUM_TARGETS; k++) {

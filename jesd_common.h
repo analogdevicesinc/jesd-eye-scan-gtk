@@ -104,6 +104,7 @@ struct jesd204b_xcvr_eyescan_info {
 	unsigned long lane_rate;
 	int xcvr_type;		/* XT: field, -1 when not reported */
 	int ext_link_owner;	/* EXT: field, -1 when not reported */
+	int vs_range;		/* VR: field (RX_EYESCAN_VS_RANGE), -1 when not reported */
 	char gt_interface_path[PATH_MAX];
 };
 
