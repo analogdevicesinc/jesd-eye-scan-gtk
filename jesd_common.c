@@ -3,7 +3,9 @@
 *   @brief  JESD204 Status Information Utility
 *   @author Michael Hennerich (michael.hennerich@analog.com)
 ********************************************************************************
-* Copyright 2014-2025(c) Analog Devices, Inc. All rights reserved.
+* Copyright (c) 2019-2026 Analog Devices, Inc. All rights reserved.
+*
+* SPDX-License-Identifier: LicenseRef-ADI-BSD-5-Clause
 *
 * An ADI specific BSD license, which can be found in the top level directory
 * of this repository (LICENSE.txt), and also on-line at:
@@ -385,12 +387,22 @@ struct jesd_iio_context *jesd_iio_create_context(const char *uri)
 	jctx->num_jesd_devices = 0;
 	jctx->num_xcvr_devices = 0;
 
+	jctx->num_aurora_devices = 0;
+
 	for (i = 0; i < nb_devices; i++) {
 		struct iio_device *dev = iio_context_get_device(ctx, i);
 		const char *name = get_label_or_name_or_id(dev);
+		const char *dev_name = iio_device_get_name(dev);
 
 		if (!name)
 			continue;
+
+		/* Aurora status devices are matched on the IIO name, labels vary */
+		if (dev_name && !strcmp(dev_name, AURORA_STATUS_DRIVER_NAME)) {
+			if (jctx->num_aurora_devices < MAX_DEVICES)
+				jctx->aurora_devices[jctx->num_aurora_devices++] = dev;
+			continue;
+		}
 
 		/* Add any device with "axi-jesd204-" in the name */
 		if (strstr(name, "axi-jesd204-") && jctx->num_jesd_devices < MAX_DEVICES) {
@@ -916,4 +928,301 @@ int jesd_write_attr(const char *path_or_device, const char *attr, const char *va
 	fclose(fp);
 
 	return ret < 0 ? ret : 0;
+}
+
+/* =================================================================== */
+/* Aurora link status (axi-aurora-status) */
+/* =================================================================== */
+
+const struct jesd_aurora_attr_desc jesd_aurora_attrs[AURORA_NUM_ATTRS] = {
+	[AURORA_CHANNEL_UP]	= { "channel_up",	"Channel up" },
+	[AURORA_LANE_UP_MASK]	= { "lane_up_mask",	"Lane up mask" },
+	[AURORA_GT_PLL_LOCK]	= { "gt_pll_lock",	"GT PLL locked" },
+	[AURORA_MMCM_LOCKED]	= { "mmcm_locked",	"MMCM locked" },
+	[AURORA_SOFT_ERRORS]	= { "soft_errors",	"Soft errors" },
+	[AURORA_HARD_ERRORS]	= { "hard_errors",	"Hard errors" },
+	[AURORA_LINK_DROPS]	= { "link_drops",	"Link drops" },
+	[AURORA_PAYLOAD_ERRORS]	= { "payload_errors",	"Payload errors" },
+	[AURORA_PAYLOAD_WORDS]	= { "payload_words",	"Payload words" },
+	[AURORA_PAYLOAD_LOCKED]	= { "payload_locked",	"Payload checker locked" },
+	[AURORA_NUM_LANES]	= { "num_lanes",	"Lanes" },
+};
+
+static void strip_trailing_space(char *buf)
+{
+	size_t len = strlen(buf);
+
+	while (len && isspace((unsigned char)buf[len - 1]))
+		buf[--len] = '\0';
+}
+
+/* Read a sysfs (or DT property) file as a string. Returns 0 or -errno. */
+static int sysfs_read_str(const char *dir, const char *attr, char *buf, size_t len)
+{
+	char path[PATH_MAX];
+	size_t n;
+	FILE *f;
+
+	if (!len)
+		return -EINVAL;
+
+	snprintf(path, sizeof(path), "%s/%s", dir, attr);
+	f = fopen(path, "r");
+	if (!f)
+		return -errno;
+
+	n = fread(buf, 1, len - 1, f);
+	if (!n && ferror(f)) {
+		int ret = errno ? -errno : -EIO;
+
+		fclose(f);
+		return ret;
+	}
+	fclose(f);
+
+	buf[n] = '\0';
+	strip_trailing_space(buf);
+
+	return 0;
+}
+
+static int sysfs_write_str(const char *dir, const char *attr, const char *value)
+{
+	char path[PATH_MAX];
+	FILE *f;
+	int ret;
+
+	snprintf(path, sizeof(path), "%s/%s", dir, attr);
+	f = fopen(path, "w");
+	if (!f)
+		return -errno;
+
+	ret = fputs(value, f) < 0 ? -EIO : 0;
+	if (fclose(f) && !ret)
+		ret = -errno;
+
+	return ret;
+}
+
+static int jesd_aurora_read_attr(const struct jesd_aurora_dev *dev,
+				 const char *attr, char *buf, size_t len)
+{
+	int ret;
+
+	if (dev->iio_dev) {
+		ret = jesd_iio_read_attr(dev->iio_dev, attr, buf, len);
+		if (ret < 0)
+			return ret;
+		buf[len - 1] = '\0';
+		strip_trailing_space(buf);
+		return 0;
+	}
+
+	return sysfs_read_str(dev->path, attr, buf, len);
+}
+
+static int jesd_aurora_write_attr(const struct jesd_aurora_dev *dev,
+				  const char *attr, const char *value)
+{
+	int ret;
+
+	if (dev->iio_dev) {
+		ret = jesd_iio_write_attr(dev->iio_dev, attr, value);
+		return ret < 0 ? ret : 0;
+	}
+
+	return sysfs_write_str(dev->path, attr, value);
+}
+
+static int jesd_aurora_dirent_filter(const struct dirent *de)
+{
+	return de->d_name[0] != '.';
+}
+
+int jesd_aurora_find_devices(const char *sysroot,
+			     struct jesd_aurora_dev devs[MAX_DEVICES])
+{
+	int num = 0;
+
+	if (g_jesd_iio_ctx) {
+#ifdef USE_LIBIIO
+		int i;
+
+		for (i = 0; i < g_jesd_iio_ctx->num_aurora_devices && num < MAX_DEVICES; i++) {
+			struct jesd_aurora_dev *a = &devs[num++];
+			struct iio_device *dev = g_jesd_iio_ctx->aurora_devices[i];
+
+			memset(a, 0, sizeof(*a));
+			a->iio_dev = dev;
+			snprintf(a->name, sizeof(a->name), "%s", get_label_or_name_or_id(dev));
+			snprintf(a->path, sizeof(a->path), "iio:%s", a->name);
+			if (jesd_aurora_read_attr(a, "xcvr_label", a->xcvr_label,
+						  sizeof(a->xcvr_label)))
+				a->xcvr_label[0] = '\0';
+		}
+#endif
+		return num;
+	} else {
+		char dir[PATH_MAX], buf[128];
+		struct dirent **list;
+		int i, n;
+
+		snprintf(dir, sizeof(dir), "%s/sys/bus/iio/devices", sysroot ? sysroot : "");
+		n = scandir(dir, &list, jesd_aurora_dirent_filter, alphasort);
+		if (n < 0)
+			return 0;
+
+		for (i = 0; i < n; i++) {
+			char dev_dir[PATH_MAX];
+			struct jesd_aurora_dev *a;
+
+			if (snprintf(dev_dir, sizeof(dev_dir), "%s/%s", dir,
+				     list[i]->d_name) >= (int)sizeof(dev_dir)) {
+				free(list[i]);
+				continue;
+			}
+
+			if (num < MAX_DEVICES && !sysfs_read_str(dev_dir, "name", buf, sizeof(buf)) &&
+			    !strcmp(buf, AURORA_STATUS_DRIVER_NAME)) {
+				a = &devs[num++];
+				memset(a, 0, sizeof(*a));
+				snprintf(a->path, sizeof(a->path), "%s", dev_dir);
+				if (sysfs_read_str(dev_dir, "label", a->name, sizeof(a->name)) ||
+				    !a->name[0]) {
+					/* truncation is harmless, it is only a display name */
+					if (snprintf(a->name, sizeof(a->name), "%s",
+						     list[i]->d_name) < 0)
+						a->name[0] = '\0';
+				}
+				if (sysfs_read_str(dev_dir, "xcvr_label", a->xcvr_label,
+						   sizeof(a->xcvr_label)))
+					a->xcvr_label[0] = '\0';
+			}
+			free(list[i]);
+		}
+		free(list);
+	}
+
+	return num;
+}
+
+int jesd_aurora_read_status(const struct jesd_aurora_dev *dev,
+			    struct jesd_aurora_status *st)
+{
+	char buf[64];
+	int i;
+
+	memset(st, 0, sizeof(*st));
+
+	for (i = 0; i < AURORA_NUM_ATTRS; i++) {
+		char *end;
+
+		if (jesd_aurora_read_attr(dev, jesd_aurora_attrs[i].attr, buf, sizeof(buf)))
+			continue;
+
+		st->val[i] = strtoull(buf, &end, 0);
+		if (end != buf)
+			st->valid |= 1U << i;
+	}
+
+	return st->valid ? 0 : -ENODEV;
+}
+
+int jesd_aurora_clear_counters(const struct jesd_aurora_dev *dev)
+{
+	return jesd_aurora_write_attr(dev, "clear_counters", "1");
+}
+
+int jesd_aurora_find_for_xcvr(const struct jesd_aurora_dev *devs, int num,
+			      const char *xcvr_path)
+{
+	char ids[3][128];
+	const char *p = xcvr_path;
+	int i, j, nids = 0;
+
+	if (!xcvr_path)
+		return -1;
+
+	if (!strncmp(p, "iio:context/", strlen("iio:context/")))
+		p += strlen("iio:context/");
+
+	if (!strncmp(p, "iio:", strlen("iio:"))) {
+		/* libiio: the transceiver label (or name) */
+		snprintf(ids[nids++], sizeof(ids[0]), "%s", p + strlen("iio:"));
+	} else {
+		/* sysfs: platform device name and DT label of the transceiver */
+		const char *base = strrchr(xcvr_path, '/');
+
+		snprintf(ids[nids++], sizeof(ids[0]), "%s", base ? base + 1 : xcvr_path);
+		if (!sysfs_read_str(xcvr_path, "of_node/label", ids[nids], sizeof(ids[0])))
+			nids++;
+		if (!sysfs_read_str(xcvr_path, "label", ids[nids], sizeof(ids[0])))
+			nids++;
+	}
+
+	for (i = 0; i < num; i++) {
+		if (!devs[i].xcvr_label[0])
+			continue;
+		for (j = 0; j < nids; j++)
+			if (!strcmp(devs[i].xcvr_label, ids[j]))
+				return i;
+	}
+
+	return -1;
+}
+
+int jesd_aurora_find_item(const struct jesd_aurora_dev *devs, int num,
+			  const char *item)
+{
+	int i;
+
+	if (!item || strncmp(item, AURORA_ITEM_PREFIX, strlen(AURORA_ITEM_PREFIX)))
+		return -1;
+
+	item += strlen(AURORA_ITEM_PREFIX);
+	for (i = 0; i < num; i++)
+		if (!strcmp(devs[i].name, item))
+			return i;
+
+	return -1;
+}
+
+int jesd_aurora_value_ok(const struct jesd_aurora_status *st,
+			 enum jesd_aurora_attr attr)
+{
+	unsigned long long v = st->val[attr];
+
+	if (!(st->valid & (1U << attr)))
+		return -1;
+
+	switch (attr) {
+	case AURORA_CHANNEL_UP:
+	case AURORA_GT_PLL_LOCK:
+	case AURORA_MMCM_LOCKED:
+	case AURORA_PAYLOAD_LOCKED:
+		return v == 1;
+	case AURORA_SOFT_ERRORS:
+	case AURORA_HARD_ERRORS:
+	case AURORA_LINK_DROPS:
+	case AURORA_PAYLOAD_ERRORS:
+		return v == 0;
+	case AURORA_LANE_UP_MASK:
+		if ((st->valid & (1U << AURORA_NUM_LANES)) &&
+		    st->val[AURORA_NUM_LANES] > 0 && st->val[AURORA_NUM_LANES] < 64)
+			return v == (1ULL << st->val[AURORA_NUM_LANES]) - 1;
+		return v != 0;
+	default:
+		return -1;
+	}
+}
+
+void jesd_aurora_format(const struct jesd_aurora_status *st,
+			enum jesd_aurora_attr attr, char *buf, size_t len)
+{
+	if (!(st->valid & (1U << attr)))
+		snprintf(buf, len, "N/A");
+	else if (attr == AURORA_LANE_UP_MASK)
+		snprintf(buf, len, "0x%llx", st->val[attr]);
+	else
+		snprintf(buf, len, "%llu", st->val[attr]);
 }

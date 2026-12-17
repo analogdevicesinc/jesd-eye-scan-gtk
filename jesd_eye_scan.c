@@ -114,6 +114,16 @@ struct jesd204b_laneinfo lane_info[MAX_LANES];
 struct jesd204b_xcvr_eyescan_info eyescan_info;
 char jesd_devices[MAX_DEVICES][PATH_MAX];
 
+/* Aurora link status devices, listed after the JESD204 cores */
+struct jesd_aurora_dev aurora_devs[MAX_DEVICES];
+int num_aurora_devs;
+/* Status device paired with the selected transceiver, or -1 */
+int eyescan_aurora_idx = -1;
+GtkWidget *aurora_frame;
+GtkWidget *aurora_value[AURORA_NUM_ATTRS];
+GtkWidget *jesd_status_frame;
+GtkWidget *jesd_lane_frame;
+
 unsigned long long get_lane_rate(unsigned lane)
 {
 	if (lane >= MAX_LANES) {
@@ -428,7 +438,8 @@ int plot(struct jesd204b_xcvr_eyescan_info *info, char *file, unsigned lane,
 
 const char *eye_title_prefix(const struct jesd204b_xcvr_eyescan_info *info)
 {
-	return info->ext_link_owner == 1 ? "Aurora" : "JESD204";
+	return (info->ext_link_owner == 1 || eyescan_aurora_idx >= 0) ?
+	       "Aurora" : "JESD204";
 }
 
 int write_sysfs(char *filename, char *basedir, char *val)
@@ -874,6 +885,59 @@ void terminate_pressed_cb(GtkButton *button, gpointer user_data)
 	}
 }
 
+/* Select the entry with this text in a GtkComboBoxText */
+static void combo_select_text(GtkWidget *combo, const char *text)
+{
+	GtkTreeModel *model = gtk_combo_box_get_model(GTK_COMBO_BOX(combo));
+	GtkTreeIter it;
+	gboolean valid;
+	int i = 0;
+
+	for (valid = gtk_tree_model_get_iter_first(model, &it); valid;
+	     valid = gtk_tree_model_iter_next(model, &it), i++) {
+		gchar *str = NULL;
+
+		gtk_tree_model_get(model, &it, 0, &str, -1);
+		if (str && !strcmp(str, text)) {
+			g_free(str);
+			gtk_combo_box_set_active(GTK_COMBO_BOX(combo), i);
+			return;
+		}
+		g_free(str);
+	}
+}
+
+/*
+ * An xcvr is "Aurora" when eyescan_info reports EXT: 1 (monitor-only mode)
+ * or when an axi-aurora-status device names it in xcvr_label. Show the paired
+ * status device on the status page.
+ */
+static void aurora_pair_xcvr(struct jesd204b_xcvr_eyescan_info *info)
+{
+	char item[sizeof(AURORA_ITEM_PREFIX) + sizeof(aurora_devs[0].name)];
+
+	eyescan_aurora_idx = jesd_aurora_find_for_xcvr(aurora_devs, num_aurora_devs,
+						       info->gt_interface_path);
+
+	if (info->ext_link_owner != 1 && eyescan_aurora_idx < 0)
+		return;
+
+	print_output_sys(stdout, "Aurora transceiver (XT: %d, external link owner: %s)\n",
+			 info->xcvr_type, info->ext_link_owner == 1 ? "yes" :
+			 info->ext_link_owner == 0 ? "no" : "not reported");
+
+	if (eyescan_aurora_idx < 0) {
+		print_output_sys(stdout, "No axi-aurora-status device names this transceiver\n");
+		return;
+	}
+
+	print_output_sys(stdout, "Link status: %s (Status Information page)\n",
+			 aurora_devs[eyescan_aurora_idx].name);
+	snprintf(item, sizeof(item), AURORA_ITEM_PREFIX "%s",
+		 aurora_devs[eyescan_aurora_idx].name);
+	combo_select_text(jesd_core_selection, item);
+}
+
 void device_select_pressed_cb(GtkComboBoxText *combo_box, gpointer user_data)
 {
 	int i, ret;
@@ -904,6 +968,8 @@ void device_select_pressed_cb(GtkComboBoxText *combo_box, gpointer user_data)
 	if (ret) {
 		return;
 	}
+
+	aurora_pair_xcvr(info);
 
 	gtk_combo_box_text_remove_all(GTK_COMBO_BOX_TEXT(min_ber));
 	gtk_combo_box_text_remove_all(GTK_COMBO_BOX_TEXT(max_ber));
@@ -1206,9 +1272,120 @@ int jesd_update_status(const char *path)
 	return encoder;
 }
 
+static void aurora_show(gboolean show)
+{
+	if (show) {
+		gtk_widget_hide(jesd_status_frame);
+		gtk_widget_hide(jesd_lane_frame);
+		gtk_widget_show(aurora_frame);
+	} else {
+		gtk_widget_hide(aurora_frame);
+		gtk_widget_show(jesd_status_frame);
+		gtk_widget_show(jesd_lane_frame);
+	}
+}
+
+static void aurora_update_status(int idx)
+{
+	struct jesd_aurora_status st;
+	char text[64];
+	int i, ok;
+
+	g_mutex_lock(mutex);
+	jesd_aurora_read_status(&aurora_devs[idx], &st);
+	g_mutex_unlock(mutex);
+
+	for (i = 0; i < AURORA_NUM_ATTRS; i++) {
+		jesd_aurora_format(&st, i, text, sizeof(text));
+		gtk_label_set_text(GTK_LABEL(aurora_value[i]), text);
+		ok = jesd_aurora_value_ok(&st, i);
+		if (ok >= 0)
+			set_widget_color(aurora_value[i], ok ? &color_green : &color_red);
+	}
+}
+
+static int aurora_selected_idx(void)
+{
+	gchar *item = gtk_combo_box_text_get_active_text(GTK_COMBO_BOX_TEXT(jesd_core_selection));
+	int idx = jesd_aurora_find_item(aurora_devs, num_aurora_devs, item);
+
+	g_free(item);
+
+	return idx;
+}
+
+void aurora_clear_counters_cb(GtkButton *button, gpointer user_data)
+{
+	int idx = aurora_selected_idx();
+	int ret;
+
+	if (idx < 0)
+		return;
+
+	g_mutex_lock(mutex);
+	ret = jesd_aurora_clear_counters(&aurora_devs[idx]);
+	g_mutex_unlock(mutex);
+
+	if (ret)
+		print_output_sys(stderr, "Failed to clear the counters of %s (%d)\n",
+				 aurora_devs[idx].name, ret);
+
+	aurora_update_status(idx);
+}
+
+/* "Aurora Link Status" frame, shown in place of the JESD204 status */
+static void aurora_create_frame(GtkBuilder *builder)
+{
+	GtkWidget *box4 = GTK_WIDGET(gtk_builder_get_object(builder, "box4"));
+	GtkWidget *grid, *label, *align, *button;
+	int i;
+
+	jesd_status_frame = GTK_WIDGET(gtk_builder_get_object(builder, "frame9"));
+	jesd_lane_frame = GTK_WIDGET(gtk_builder_get_object(builder, "frame_lane_status"));
+
+	aurora_frame = gtk_frame_new(NULL);
+	label = gtk_label_new(NULL);
+	gtk_label_set_markup(GTK_LABEL(label), "<b>Aurora Link Status</b>");
+	gtk_frame_set_label_widget(GTK_FRAME(aurora_frame), label);
+	gtk_frame_set_shadow_type(GTK_FRAME(aurora_frame), GTK_SHADOW_IN);
+	gtk_widget_set_margin_start(aurora_frame, 5);
+	gtk_widget_set_margin_end(aurora_frame, 5);
+	gtk_widget_set_margin_top(aurora_frame, 5);
+	gtk_widget_set_margin_bottom(aurora_frame, 5);
+
+	grid = gtk_grid_new();
+	gtk_grid_set_column_spacing(GTK_GRID(grid), 20);
+	gtk_grid_set_row_spacing(GTK_GRID(grid), 4);
+	gtk_widget_set_margin_start(grid, 12);
+
+	for (i = 0; i < AURORA_NUM_ATTRS; i++) {
+		label = gtk_label_new(jesd_aurora_attrs[i].label);
+		my_gtk_label_set_xalign(GTK_LABEL(label), 0);
+		gtk_grid_attach(GTK_GRID(grid), label, 0, i, 1, 1);
+
+		aurora_value[i] = gtk_label_new("N/A");
+		my_gtk_label_set_xalign(GTK_LABEL(aurora_value[i]), 0);
+		gtk_grid_attach(GTK_GRID(grid), aurora_value[i], 1, i, 1, 1);
+	}
+
+	button = gtk_button_new_with_label("Clear counters");
+	g_signal_connect(button, "clicked", G_CALLBACK(aurora_clear_counters_cb), NULL);
+	align = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+	gtk_box_pack_start(GTK_BOX(align), button, FALSE, FALSE, 0);
+	gtk_grid_attach(GTK_GRID(grid), align, 0, AURORA_NUM_ATTRS, 2, 1);
+
+	gtk_container_add(GTK_CONTAINER(aurora_frame), grid);
+	gtk_box_pack_start(GTK_BOX(box4), aurora_frame, FALSE, TRUE, 2);
+	gtk_box_reorder_child(GTK_BOX(box4), aurora_frame, 1);
+
+	gtk_widget_show_all(aurora_frame);
+	gtk_widget_set_no_show_all(aurora_frame, TRUE);
+	gtk_widget_hide(aurora_frame);
+}
+
 static int update_status(GtkComboBoxText *combo_box, int *encoder)
 {
-	int cnt = 0;
+	int cnt = 0, idx;
 	char *path;
 
 	gchar *item = gtk_combo_box_text_get_active_text(GTK_COMBO_BOX_TEXT(combo_box));
@@ -1216,6 +1393,19 @@ static int update_status(GtkComboBoxText *combo_box, int *encoder)
 	if (item == NULL) {
 		return cnt;
 	}
+
+	idx = jesd_aurora_find_item(aurora_devs, num_aurora_devs, item);
+	if (idx >= 0) {
+		g_free(item);
+		if (grid) {
+			gtk_widget_destroy(GTK_WIDGET(grid));
+			grid = NULL;
+		}
+		aurora_show(TRUE);
+		aurora_update_status(idx);
+		return 0;
+	}
+	aurora_show(FALSE);
 
 	g_mutex_lock(mutex);
 	if (g_jesd_iio_ctx) {
@@ -1432,12 +1622,29 @@ int main(int argc, char *argv[])
 	g_signal_connect(G_OBJECT(main_window), "destroy",
 			 G_CALLBACK(gtk_main_quit), NULL);
 
-	if (!get_devices(basedir, XCVR_DRIVER_NAME, "eyescan_info", device_select)) {
-		get_devices(basedir, XCVR_NEW_DRIVER_NAME, "eyescan_info", device_select);
-	}
+	aurora_create_frame(builder);
+	num_aurora_devs = jesd_aurora_find_devices(path, aurora_devs);
+
 	get_devices(basedir, JESD204_RX_DRIVER_NAME, "status", jesd_core_selection);
 	if (!g_jesd_iio_ctx) {
 		get_devices(basedir, JESD204_TX_DRIVER_NAME, "status", jesd_core_selection);
+	}
+
+	/* Aurora status devices go after the JESD204 cores */
+	for (i = 0; i < num_aurora_devs; i++) {
+		char item[sizeof(AURORA_ITEM_PREFIX) + sizeof(aurora_devs[0].name)];
+
+		if (snprintf(item, sizeof(item), AURORA_ITEM_PREFIX "%s",
+			     aurora_devs[i].name) >= (int)sizeof(item))
+			continue;
+		gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(jesd_core_selection), item);
+	}
+	if (gtk_combo_box_get_active(GTK_COMBO_BOX(jesd_core_selection)) < 0)
+		gtk_combo_box_set_active(GTK_COMBO_BOX(jesd_core_selection), 0);
+
+	/* Transceivers last: selecting one pairs it with its Aurora status */
+	if (!get_devices(basedir, XCVR_DRIVER_NAME, "eyescan_info", device_select)) {
+		get_devices(basedir, XCVR_NEW_DRIVER_NAME, "eyescan_info", device_select);
 	}
 
 	logo = GTK_IMAGE(gtk_builder_get_object(builder, "logo"));

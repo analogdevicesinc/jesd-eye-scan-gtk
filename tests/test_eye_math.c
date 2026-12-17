@@ -452,7 +452,8 @@ static int make_fake_sysfs(const char *root)
 	ret |= mkdirs(tmp);
 	ret |= mkdirs(drv);
 	unlink(link);
-	ret |= symlink(dev, link);
+	/* relative, like the real sysfs driver links */
+	ret |= symlink("../../../../devices/platform/84a60000.axi-adxcvr", link);
 
 	ret |= WRITE_STR(dev, "eyescan_info",
 			 "x65,y255 CDRDW: 40 LPM: 0 NL: 1 LR: 10312500 XT: 8 EXT: 1\n");
