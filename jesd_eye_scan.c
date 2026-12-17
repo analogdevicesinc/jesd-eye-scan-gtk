@@ -669,6 +669,17 @@ int read_eyescan_info(const char *basedir,
 
 	/* Works for both sysfs paths and "iio:" devices */
 	ret = jesd_read_attr(basedir, "eyescan_info", buf, sizeof(buf));
+	if (ret == -ENODATA) {
+		/*
+		 * Since Linux commit ee9715959ae1 ("iio: jesd204: axi_adxcvr: Add
+		 * access checks for eye_data and PRBS attributes") the driver
+		 * hides eyescan_info until a lane has been written to "enable",
+		 * which is never the case right after boot. Enable lane 0 once
+		 * and read it again; the scan writes the requested lane later.
+		 */
+		write_sysfs(JESD204B_LANE_ENABLE, (char *)basedir, "0");
+		ret = jesd_read_attr(basedir, "eyescan_info", buf, sizeof(buf));
+	}
 	if (ret < 0) {
 		print_output_sys(stderr, "Failed to read eyescan_info of %s\n", basedir);
 		print_output_sys(stderr, "Select axi-adxcvr-rx device!\n");
