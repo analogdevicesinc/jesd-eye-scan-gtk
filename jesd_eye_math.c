@@ -657,7 +657,7 @@ int eye_write_csv(FILE *f, const struct eye_grid *g, double mv_per_code)
 }
 
 static const char *const eye_target_color[EYE_NUM_TARGETS] = {
-	"#00ff00", "#ffff00", "#ff00ff"
+	"#00ff00", "#00ffff", "#ff00ff"
 };
 
 void eye_gnuplot_emit(FILE *gp, const struct eye_grid *g,
@@ -702,7 +702,7 @@ void eye_gnuplot_emit(FILE *gp, const struct eye_grid *g,
 	fprintf(gp, "set grid xtics ytics front lc rgb 'grey'\n");
 	fprintf(gp, "set cblabel 'BER 10E'\n");
 	fprintf(gp, "set cntrparam levels incremental -1,-1,%i\n", (int)log10(max_ber));
-	fprintf(gp, "set key inside right top vertical opaque\n");
+	fprintf(gp, "set key inside left top vertical\n");
 	fprintf(gp,
 		"set arrow from -0.175,0 to 0,22.5 nohead front lw 1 lc rgb \'white\'\n");
 	fprintf(gp,

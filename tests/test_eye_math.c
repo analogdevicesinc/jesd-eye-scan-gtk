@@ -1,6 +1,7 @@
 /***************************************************************************//**
  *   @file   test_eye_math.c
- *   @brief  Unit tests for eyescan_info parsing and the eye BER math
+ *   @brief  Unit tests for eyescan_info parsing, the eye BER math and the
+ *           Aurora status helpers
 ********************************************************************************
 * Copyright (c) 2026 Analog Devices, Inc. All rights reserved.
 *
@@ -399,6 +400,55 @@ static void test_closed_eye(void)
 	free(raw);
 }
 
+static void test_aurora(void)
+{
+	struct jesd_aurora_dev devs[2];
+	struct jesd_aurora_status st;
+	char buf[32];
+
+	memset(devs, 0, sizeof(devs));
+	strcpy(devs[0].name, "aurora-a");
+	strcpy(devs[0].xcvr_label, "axi-adxcvr-aurora-a");
+	strcpy(devs[1].name, "aurora-b");
+	strcpy(devs[1].xcvr_label, "axi-adxcvr-aurora-b");
+
+	/* libiio paths as the GUI and headless mode build them */
+	CHECK(jesd_aurora_find_for_xcvr(devs, 2, "iio:context/iio:axi-adxcvr-aurora-b") == 1);
+	CHECK(jesd_aurora_find_for_xcvr(devs, 2, "iio:axi-adxcvr-aurora-a") == 0);
+	CHECK(jesd_aurora_find_for_xcvr(devs, 2, "iio:context/iio:axi-adxcvr-rx") == -1);
+	/* sysfs: platform device name (DT label is covered by the headless test) */
+	CHECK(jesd_aurora_find_for_xcvr(devs, 2, "/nonexistent/axi_adxcvr/axi-adxcvr-aurora-b") == 1);
+	CHECK(jesd_aurora_find_for_xcvr(devs, 2, "/nonexistent/axi_adxcvr/84a60000.axi-adxcvr") == -1);
+
+	CHECK(jesd_aurora_find_item(devs, 2, AURORA_ITEM_PREFIX "aurora-b") == 1);
+	CHECK(jesd_aurora_find_item(devs, 2, "iio:axi-jesd204-rx") == -1);
+	CHECK(jesd_aurora_find_item(devs, 2, NULL) == -1);
+
+	memset(&st, 0, sizeof(st));
+	st.valid = (1U << AURORA_NUM_ATTRS) - 1;
+	st.val[AURORA_CHANNEL_UP] = 1;
+	st.val[AURORA_SOFT_ERRORS] = 2;
+	st.val[AURORA_NUM_LANES] = 2;
+	st.val[AURORA_LANE_UP_MASK] = 1;
+	st.val[AURORA_PAYLOAD_WORDS] = 18446744073709551615ULL;
+	CHECK(jesd_aurora_value_ok(&st, AURORA_CHANNEL_UP) == 1);
+	CHECK(jesd_aurora_value_ok(&st, AURORA_SOFT_ERRORS) == 0);
+	CHECK(jesd_aurora_value_ok(&st, AURORA_HARD_ERRORS) == 1);
+	CHECK(jesd_aurora_value_ok(&st, AURORA_MMCM_LOCKED) == 0);
+	CHECK(jesd_aurora_value_ok(&st, AURORA_LANE_UP_MASK) == 0);
+	st.val[AURORA_LANE_UP_MASK] = 3;
+	CHECK(jesd_aurora_value_ok(&st, AURORA_LANE_UP_MASK) == 1);
+	CHECK(jesd_aurora_value_ok(&st, AURORA_PAYLOAD_WORDS) == -1);
+	jesd_aurora_format(&st, AURORA_LANE_UP_MASK, buf, sizeof(buf));
+	CHECK(!strcmp(buf, "0x3"));
+	jesd_aurora_format(&st, AURORA_PAYLOAD_WORDS, buf, sizeof(buf));
+	CHECK(!strcmp(buf, "18446744073709551615"));
+	st.valid &= ~(1U << AURORA_LINK_DROPS);
+	jesd_aurora_format(&st, AURORA_LINK_DROPS, buf, sizeof(buf));
+	CHECK(!strcmp(buf, "N/A"));
+	CHECK(jesd_aurora_value_ok(&st, AURORA_LINK_DROPS) == -1);
+}
+
 static int write_file(const char *dir, const char *name, const void *data, size_t len)
 {
 	char path[PATH_MAX];
@@ -497,6 +547,7 @@ int main(int argc, char *argv[])
 	test_decode();
 	test_synthetic_eye();
 	test_closed_eye();
+	test_aurora();
 
 	if (failures) {
 		fprintf(stderr, "%d check(s) failed\n", failures);
