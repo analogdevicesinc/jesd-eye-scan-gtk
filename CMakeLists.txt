@@ -99,6 +99,8 @@ endif()
 
 # Common source files
 set(COMMON_SOURCES jesd_common.c jesd_common.h)
+# Eye scan decoding, BER extrapolation and export (no GTK dependency)
+set(EYE_MATH_SOURCES jesd_eye_math.c jesd_eye_math.h)
 
 # jesd_status executable
 if(USE_JESD_STATUS)
@@ -112,7 +114,8 @@ endif()
 # jesd_eye_scan executable
 if(USE_JESD_EYE_SCAN)
     find_package(Threads REQUIRED)
-    add_executable(${JESD_EYE_SCAN_TARGET} jesd_eye_scan.c ${COMMON_SOURCES})
+    add_executable(${JESD_EYE_SCAN_TARGET} jesd_eye_scan.c jesd_eye_scan.h
+                   jesd_eye_headless.c ${EYE_MATH_SOURCES} ${COMMON_SOURCES})
     target_link_libraries(jesd_eye_scan ${GTK3_LIBRARIES} m Threads::Threads)
     if(USE_LIBIIO)
         target_link_libraries(jesd_eye_scan ${LIBIIO_LIBRARIES})
@@ -122,6 +125,49 @@ endif()
 # jesd204_topology executable (standalone, no external dependencies)
 if(USE_JESD204_TOPOLOGY)
     add_executable(${JESD204_TOPOLOGY_TARGET} jesd204_topology.c)
+endif()
+
+# Unit tests (ctest)
+option(BUILD_TESTS "Build the unit tests" ON)
+if(BUILD_TESTS)
+    enable_testing()
+    add_executable(test_eye_math tests/test_eye_math.c ${EYE_MATH_SOURCES}
+                   ${COMMON_SOURCES})
+    target_include_directories(test_eye_math PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_link_libraries(test_eye_math m)
+    if(USE_LIBIIO)
+        target_link_libraries(test_eye_math ${LIBIIO_LIBRARIES})
+    endif()
+    add_test(NAME eye_math COMMAND test_eye_math)
+
+    if(USE_JESD_EYE_SCAN)
+        # Headless mode must fail cleanly when the device does not exist
+        add_test(NAME headless_missing_device
+                 COMMAND jesd_eye_scan -p ${CMAKE_CURRENT_BINARY_DIR}/no-such-root
+                         --device none --out ${CMAKE_CURRENT_BINARY_DIR}/none)
+        set_tests_properties(headless_missing_device PROPERTIES WILL_FAIL TRUE)
+
+        # End to end capture on a fake sysfs tree (needs gnuplot for the PNG)
+        find_program(GNUPLOT_EXECUTABLE gnuplot)
+        if(GNUPLOT_EXECUTABLE)
+            add_test(NAME headless_fake_sysfs
+                     COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/tests/headless_fake_sysfs.sh
+                             $<TARGET_FILE:test_eye_math> $<TARGET_FILE:jesd_eye_scan>
+                             ${CMAKE_CURRENT_BINARY_DIR}/headless_fake_sysfs)
+        endif()
+    endif()
+
+    if(USE_JESD_STATUS)
+        # Aurora GTM status rendering in a pseudo terminal
+        find_program(SCRIPT_EXECUTABLE script)
+        find_program(TIMEOUT_EXECUTABLE timeout)
+        if(SCRIPT_EXECUTABLE AND TIMEOUT_EXECUTABLE)
+            add_test(NAME jesd_status_gtm
+                     COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/tests/jesd_status_gtm.sh
+                             $<TARGET_FILE:test_eye_math> $<TARGET_FILE:jesd_status>
+                             ${CMAKE_CURRENT_BINARY_DIR}/jesd_status_gtm)
+        endif()
+    endif()
 endif()
 
 # Set default install prefix to match Makefile

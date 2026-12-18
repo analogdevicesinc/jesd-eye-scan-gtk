@@ -3,7 +3,9 @@
 *   @brief  JESD204 Status Information Utility
 *   @author Michael Hennerich (michael.hennerich@analog.com)
 ********************************************************************************
-* Copyright 2014-2025(c) Analog Devices, Inc. All rights reserved.
+* Copyright (c) 2019-2026 Analog Devices, Inc. All rights reserved.
+*
+* SPDX-License-Identifier: LicenseRef-ADI-BSD-5-Clause
 *
 * An ADI specific BSD license, which can be found in the top level directory
 * of this repository (LICENSE.txt), and also on-line at:
@@ -51,6 +53,10 @@ struct iio_device;
 #define JESD204_TX_DRIVER_NAME	"axi-jesd204-tx"
 #define XCVR_DRIVER_NAME	"axi_adxcvr"
 #define XCVR_NEW_DRIVER_NAME	"axi_adxcvr_drv"
+/* IIO name of the Aurora link status/monitor peripheral */
+#define AURORA_STATUS_DRIVER_NAME	"axi-aurora-status"
+/* Prefix of Aurora status entries in the device lists of the tools */
+#define AURORA_ITEM_PREFIX	"aurora:"
 
 struct jesd204b_laneinfo {
 	unsigned did;		/* DID Device ID */
@@ -96,6 +102,9 @@ struct jesd204b_xcvr_eyescan_info {
 	unsigned num_lanes;
 	unsigned lpm;
 	unsigned long lane_rate;
+	int xcvr_type;		/* XT: field, -1 when not reported */
+	int ext_link_owner;	/* EXT: field, -1 when not reported */
+	int vs_range;		/* VR: field (RX_EYESCAN_VS_RANGE), -1 when not reported */
 	char gt_interface_path[PATH_MAX];
 };
 
@@ -135,6 +144,8 @@ struct jesd_iio_context {
 	int num_jesd_devices;
 	struct iio_device *xcvr_devices[MAX_DEVICES];  /* All transceiver devices */
 	int num_xcvr_devices;
+	struct iio_device *aurora_devices[MAX_DEVICES];  /* axi-aurora-status devices */
+	int num_aurora_devices;
 	char *uri;  /* NULL for local context */
 };
 
@@ -173,6 +184,122 @@ int jesd_write_attr(const char *path_or_device, const char *attr, const char *va
 int jesd_read_attr(const char *path_or_device, const char *attr, char *buf, size_t len);
 
 struct iio_device *get_iio_device_from_path(const char *path_or_device);
+
+/* Aurora link status (axi-aurora-status IIO devices) */
+enum jesd_aurora_attr {
+	AURORA_CHANNEL_UP,
+	AURORA_LANE_UP_MASK,
+	AURORA_GT_PLL_LOCK,
+	AURORA_MMCM_LOCKED,
+	AURORA_SOFT_ERRORS,
+	AURORA_HARD_ERRORS,
+	AURORA_LINK_DROPS,
+	AURORA_PAYLOAD_ERRORS,
+	AURORA_PAYLOAD_WORDS,
+	AURORA_PAYLOAD_LOCKED,
+	AURORA_NUM_LANES,
+	AURORA_NUM_ATTRS
+};
+
+struct jesd_aurora_attr_desc {
+	const char *attr;	/* IIO device attribute */
+	const char *label;	/* display name */
+};
+
+extern const struct jesd_aurora_attr_desc jesd_aurora_attrs[AURORA_NUM_ATTRS];
+
+struct jesd_aurora_dev {
+	char name[128];			/* IIO label, or name/id */
+	char path[PATH_MAX];		/* sysfs directory (sysfs mode) */
+	struct iio_device *iio_dev;	/* libiio mode */
+	char xcvr_label[128];		/* paired transceiver, "" if unknown */
+};
+
+struct jesd_aurora_status {
+	unsigned long long val[AURORA_NUM_ATTRS];
+	unsigned valid;			/* bit n set when val[n] was read */
+};
+
+/*
+ * Find the axi-aurora-status devices: over libiio when g_jesd_iio_ctx is set,
+ * otherwise in <sysroot>/sys/bus/iio/devices. Returns the number found.
+ */
+int jesd_aurora_find_devices(const char *sysroot,
+			     struct jesd_aurora_dev devs[MAX_DEVICES]);
+int jesd_aurora_read_status(const struct jesd_aurora_dev *dev,
+			    struct jesd_aurora_status *st);
+int jesd_aurora_clear_counters(const struct jesd_aurora_dev *dev);
+/*
+ * Index of the status device whose xcvr_label names the transceiver at
+ * xcvr_path ("iio:context/iio:<label>" or a sysfs device directory), or -1.
+ */
+int jesd_aurora_find_for_xcvr(const struct jesd_aurora_dev *devs, int num,
+			      const char *xcvr_path);
+/* Index of the device named by an AURORA_ITEM_PREFIX list entry, or -1 */
+int jesd_aurora_find_item(const struct jesd_aurora_dev *devs, int num,
+			  const char *item);
+/* 1 when the value is as expected, 0 when not, -1 for informational/unknown */
+int jesd_aurora_value_ok(const struct jesd_aurora_status *st,
+			 enum jesd_aurora_attr attr);
+void jesd_aurora_format(const struct jesd_aurora_status *st,
+			enum jesd_aurora_attr attr, char *buf, size_t len);
+
+/*
+ * Optional GT attributes of axi-aurora-status (GT quad register access, e.g.
+ * Versal GTM). Each one may exist per lane ("lane<N>_<attr>") and/or for the
+ * whole device ("<attr>"). Values are shown as the driver formats them.
+ */
+enum jesd_aurora_gt_attr {
+	AURORA_GT_PRBS_LOCKED,
+	AURORA_GT_PRBS_ERRORS,
+	AURORA_GT_PRBS_CYCLES,
+	AURORA_GT_PRBS_BER,
+	AURORA_GT_LOOPBACK,
+	AURORA_GT_PRBS_SELECT,
+	AURORA_GT_EQ_CODES,
+	AURORA_GT_NUM_ATTRS
+};
+
+#define AURORA_GT_MAX_LANES	16
+#define AURORA_GT_VAL_SIZE	192
+
+extern const struct jesd_aurora_attr_desc jesd_aurora_gt_attrs[AURORA_GT_NUM_ATTRS];
+
+/* Message shown for a status device that has GT attributes but no xcvr */
+#define AURORA_GTM_NOTE		"GTM: no fabric eye scan, see BER"
+
+struct jesd_aurora_gt_value {
+	int present;			/* the attribute exists */
+	int err;			/* 0, or the negative errno of the read */
+	char text[AURORA_GT_VAL_SIZE];
+};
+
+struct jesd_aurora_gt_status {
+	int num_lanes;			/* lanes with at least one laneN_ attribute */
+	int has_dev;			/* at least one device-wide attribute */
+	struct jesd_aurora_gt_value dev[AURORA_GT_NUM_ATTRS];
+	struct jesd_aurora_gt_value lane[AURORA_GT_MAX_LANES][AURORA_GT_NUM_ATTRS];
+};
+
+/* Returns 1 when any GT attribute was found, 0 otherwise */
+int jesd_aurora_read_gt(const struct jesd_aurora_dev *dev,
+			struct jesd_aurora_gt_status *gt);
+/* Display text of one value: the value, "settling", "n/a" or "error <n>" */
+const char *jesd_aurora_gt_text(const struct jesd_aurora_gt_value *v);
+/* 1 expected, 0 not, -1 informational (same convention as above) */
+int jesd_aurora_gt_value_ok(const struct jesd_aurora_gt_value *v,
+			    enum jesd_aurora_gt_attr attr);
+/*
+ * 1 when xcvr_label names an eye scan transceiver that exists: in the libiio
+ * context, or under <sysroot>/sys/bus/platform/drivers/axi_adxcvr*.
+ */
+int jesd_aurora_has_xcvr(const struct jesd_aurora_dev *dev, const char *sysroot);
+/*
+ * Note to show for a status device without an eye scan transceiver:
+ * AURORA_GTM_NOTE when it has GT attributes, NULL when it has a transceiver.
+ */
+const char *jesd_aurora_xcvr_note(const struct jesd_aurora_dev *dev,
+				  const char *sysroot, int has_gt);
 
 /* Global context management */
 extern struct jesd_iio_context *g_jesd_iio_ctx;

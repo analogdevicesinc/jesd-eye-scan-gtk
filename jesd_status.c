@@ -3,7 +3,9 @@
 *   @brief  JESD204 Status Information Utility
 *   @author Michael Hennerich (michael.hennerich@analog.com)
 ********************************************************************************
-* Copyright 2014-2025(c) Analog Devices, Inc. All rights reserved.
+* Copyright (c) 2019-2026 Analog Devices, Inc. All rights reserved.
+*
+* SPDX-License-Identifier: LicenseRef-ADI-BSD-5-Clause
 *
 * An ADI specific BSD license, which can be found in the top level directory
 * of this repository (LICENSE.txt), and also on-line at:
@@ -39,6 +41,12 @@ struct jesd204b_laneinfo lane_info[MAX_LANES];
 char basedir[PATH_MAX];
 char jesd_devices[MAX_DEVICES][PATH_MAX];
 WINDOW *main_win, *stat_win, *dev_win, *lane_win;
+
+/* Aurora status devices follow the JESD204 cores in jesd_devices[] */
+static struct jesd_aurora_dev aurora_devs[MAX_DEVICES];
+static int num_jesd_devs, num_aurora_devs;
+static const char *aurora_status_labels[AURORA_NUM_ATTRS + 1];
+static const char *aurora_sysroot = "";
 
 static const char *link_status_labels[] = {
 	"Link is",
@@ -407,6 +415,95 @@ static void jesd_redo_r_box(WINDOW *win, const int simple)
 	wvline(win, 0, y - 2);
 }
 
+static enum color_pairs aurora_gt_color(const struct jesd_aurora_gt_value *v,
+					 enum jesd_aurora_gt_attr attr)
+{
+	int ok = jesd_aurora_gt_value_ok(v, attr);
+
+	if (ok >= 0)
+		return ok ? C_GOOD : C_ERR;
+
+	return (v->present && v->err) ? C_CRIT : C_NORM;
+}
+
+/* GT attributes in the lane window: one row per attribute, one column per lane */
+static void aurora_update_gt(WINDOW *win, int simple, const struct jesd_aurora_gt_status *gt)
+{
+	const char *labels[AURORA_GT_NUM_ATTRS + 2];
+	int i, l, x, y, pos, n = 0, rows[AURORA_GT_NUM_ATTRS];
+
+	jesd_clear_win(win, simple);
+
+	labels[n++] = "Lane#";
+	for (i = 0; i < AURORA_GT_NUM_ATTRS; i++) {
+		int present = gt->dev[i].present;
+
+		for (l = 0; l < gt->num_lanes; l++)
+			present |= gt->lane[l][i].present;
+		rows[i] = present ? n : -1;
+		if (present)
+			labels[n++] = jesd_aurora_gt_attrs[i].label;
+	}
+	labels[n] = NULL;
+
+	x = jesd_setup_subwin(win, "(GT STATUS)", labels);
+
+	for (l = -1; l < gt->num_lanes; l++) {
+		const struct jesd_aurora_gt_value *v = l < 0 ? gt->dev : gt->lane[l];
+
+		if (l < 0 && !gt->has_dev)
+			continue;
+
+		y = 1;
+		if (l < 0)
+			pos = jesd_print_win(win, y, x, C_NORM, "all", false);
+		else
+			pos = jesd_print_win_args(win, y, x, C_NORM, "%d", l);
+
+		for (i = 0; i < AURORA_GT_NUM_ATTRS; i++) {
+			if (rows[i] < 0)
+				continue;
+			pos = jesd_maxx(pos, jesd_print_win(win, rows[i] + 1, x,
+							    aurora_gt_color(&v[i], i),
+							    jesd_aurora_gt_text(&v[i]), false));
+		}
+		x += pos + COL_SPACEING;
+	}
+
+	jesd_redo_r_box(win, simple);
+	wrefresh(win);
+}
+
+static void aurora_update_status(WINDOW *win, int x, const struct jesd_aurora_dev *dev,
+				 WINDOW *gt_win, int simple)
+{
+	static struct jesd_aurora_gt_status gt;
+	struct jesd_aurora_status st;
+	const char *note;
+	char text[64];
+	int i, ok, has_gt;
+
+	jesd_aurora_read_status(dev, &st);
+	has_gt = jesd_aurora_read_gt(dev, &gt);
+	note = jesd_aurora_xcvr_note(dev, aurora_sysroot, has_gt);
+
+	for (i = 0; i < AURORA_NUM_ATTRS; i++) {
+		jesd_aurora_format(&st, i, text, sizeof(text));
+		ok = jesd_aurora_value_ok(&st, i);
+		jesd_print_win(win, i + 1, x, ok < 0 ? C_NORM : ok ? C_GOOD : C_ERR,
+			       text, true);
+	}
+
+	/* Below the counters: why there is no eye scan for this link */
+	if (note)
+		jesd_print_win(win, AURORA_NUM_ATTRS + 2, 1, C_CRIT, note, true);
+	else
+		jesd_clear_line_from(win, AURORA_NUM_ATTRS + 2, 1);
+
+	if (has_gt)
+		aurora_update_gt(gt_win, simple, &gt);
+}
+
 static void jesd_move_device(const int old_idx, const int new_idx,
 			     const int simple)
 {
@@ -481,6 +578,19 @@ int main(int argc, char *argv[])
 		dev_num = jesd_find_devices(basedir, JESD204_RX_DRIVER_NAME, "status", jesd_devices, 0);
 		dev_num = jesd_find_devices(basedir, JESD204_TX_DRIVER_NAME, "status", jesd_devices, dev_num);
 	}
+
+	num_jesd_devs = dev_num;
+	aurora_sysroot = path;
+	num_aurora_devs = jesd_aurora_find_devices(path, aurora_devs);
+	for (i = 0; i < num_aurora_devs && dev_num < MAX_DEVICES; i++) {
+		if (snprintf(jesd_devices[dev_num], PATH_MAX, AURORA_ITEM_PREFIX "%s",
+			     aurora_devs[i].name) < PATH_MAX)
+			dev_num++;
+	}
+	num_aurora_devs = dev_num - num_jesd_devs;
+	for (i = 0; i < AURORA_NUM_ATTRS; i++)
+		aurora_status_labels[i] = jesd_aurora_attrs[i].label;
+
 	if (!dev_num) {
 		fprintf(stderr, "Failed to find JESD devices\n");
 		return 0;
@@ -505,7 +615,9 @@ int main(int argc, char *argv[])
 	dev_win = newwin(dev_num + 3, termx - 2, 1, 1);
 	stat_win = newwin(ARRAY_SIZE(link_status_labels) + 1, termx - 2, dev_num + 4,
 			  1);
-	lane_win = newwin(ARRAY_SIZE(lane_status_labels) + 1, termx - 2,
+	/* With Aurora devices, the lane window also shows the GT attributes */
+	lane_win = newwin(MAX(ARRAY_SIZE(lane_status_labels),
+			      num_aurora_devs ? AURORA_GT_NUM_ATTRS + 2 : 0) + 1, termx - 2,
 			  dev_num + ARRAY_SIZE(link_status_labels) + 5, 1);
 
 	if (!simple) {
@@ -515,8 +627,13 @@ int main(int argc, char *argv[])
 		box(lane_win, 0, 0);
 	}
 
-	mvwprintw(dev_win, 0, 1, "(DEVICES) Found %d JESD204 Link Layer peripherals",
-		  dev_num);
+	if (num_aurora_devs)
+		mvwprintw(dev_win, 0, 1,
+			  "(DEVICES) Found %d JESD204 Link Layer and %d Aurora status peripherals",
+			  num_jesd_devs, num_aurora_devs);
+	else
+		mvwprintw(dev_win, 0, 1, "(DEVICES) Found %d JESD204 Link Layer peripherals",
+			  dev_num);
 
 	for (i = 0; i < dev_num; i++) {
 		mvwprintw(dev_win, 2 + i, 1, "(%d): %s", i, jesd_devices[i]);
@@ -529,6 +646,8 @@ int main(int argc, char *argv[])
 	jesd_print_win(main_win, termy - 2, x, C_OPT, "Quit", false);
 
 	jesd_print_win(main_win, termy - 3, 1, C_OPT,
+		       num_aurora_devs ?
+		       "You can also use 'q' to quit, 'a' or 'd' to move between devices and 'c' to clear Aurora counters!" :
 		       "You can also use 'q' to quit and 'a' or 'd' to move between devices!",
 		       false);
 
@@ -540,6 +659,16 @@ int main(int argc, char *argv[])
 
 	while (true) {
 		char *path = NULL;
+
+		if (dev_idx >= num_jesd_devs) {
+			/* Aurora status in place of the JESD204 link status */
+			x = jesd_setup_subwin(stat_win, "(AURORA STATUS)", aurora_status_labels);
+			aurora_update_status(stat_win, x, &aurora_devs[dev_idx - num_jesd_devs],
+					     lane_win, simple);
+			jesd_redo_r_box(stat_win, simple);
+			wrefresh(stat_win);
+			goto wait_key;
+		}
 
 		if (g_jesd_iio_ctx) {
 			encoder = jesd_read_encoding(jesd_devices[dev_idx]);
@@ -588,6 +717,7 @@ int main(int argc, char *argv[])
 		}
 
 		wrefresh(stat_win);
+wait_key:
 		usleep(1000 * 250); /* 250 ms */
 
 		c = getch();
@@ -610,6 +740,8 @@ int main(int argc, char *argv[])
 			else
 				dev_idx--;
 			jesd_move_device(old_idx, dev_idx, simple);
+		} else if (c == 'c' && dev_idx >= num_jesd_devs) {
+			jesd_aurora_clear_counters(&aurora_devs[dev_idx - num_jesd_devs]);
 		} else if (c == KEY_F0 + MAX_DEVICES + 1 || c == 'q')
 			break;
 

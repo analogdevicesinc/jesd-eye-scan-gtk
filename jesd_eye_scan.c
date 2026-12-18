@@ -3,7 +3,9 @@
  *   @brief  JESD204 Eye Scan Visualization Utility
  *   @author Michael Hennerich (michael.hennerich@analog.com)
 ********************************************************************************
-* Copyright 2014-2025(c) Analog Devices, Inc. All rights reserved.
+* Copyright (c) 2014-2026 Analog Devices, Inc. All rights reserved.
+*
+* SPDX-License-Identifier: LicenseRef-ADI-BSD-5-Clause
 *
 * An ADI specific BSD license, which can be found in the top level directory
 * of this repository (LICENSE.txt), and also on-line at:
@@ -35,11 +37,14 @@
 #include <locale.h>
 #include <limits.h>
 #include <stddef.h>
+#include <getopt.h>
 
 #include <gtk/gtk.h>
 #include <gtk/gtkx.h>
 
 #include "jesd_common.h"
+#include "jesd_eye_math.h"
+#include "jesd_eye_scan.h"
 
 /* Wrapper to suppress deprecation warnings for color setting */
 #pragma GCC diagnostic push
@@ -109,6 +114,20 @@ enum {
 struct jesd204b_laneinfo lane_info[MAX_LANES];
 struct jesd204b_xcvr_eyescan_info eyescan_info;
 char jesd_devices[MAX_DEVICES][PATH_MAX];
+
+/* Aurora link status devices, listed after the JESD204 cores */
+struct jesd_aurora_dev aurora_devs[MAX_DEVICES];
+int num_aurora_devs;
+/* Status device paired with the selected transceiver, or -1 */
+int eyescan_aurora_idx = -1;
+GtkWidget *aurora_frame;
+GtkWidget *aurora_value[AURORA_NUM_ATTRS];
+GtkWidget *aurora_note;		/* "GTM: no fabric eye scan, see BER" etc. */
+GtkWidget *aurora_gt_holder;	/* holds aurora_gt_grid */
+GtkWidget *aurora_gt_grid;
+const char *aurora_sysroot = "";
+GtkWidget *jesd_status_frame;
+GtkWidget *jesd_lane_frame;
 
 unsigned long long get_lane_rate(unsigned lane)
 {
@@ -293,121 +312,34 @@ int print_output_sys(void *err, const char *str, ...)
 	va_end(args);
 
 	if (err == stderr) {
-		fprintf(stderr, buf, NULL);
-		gtk_text_buffer_insert_with_tags_by_name(buffer, &iter,
-							 buf, -1, "red_bg",
-							 "lmarg", "bold", NULL);
+		fputs(buf, stderr);
+		if (buffer)
+			gtk_text_buffer_insert_with_tags_by_name(buffer, &iter,
+								 buf, -1, "red_bg",
+								 "lmarg", "bold", NULL);
 	} else if (err == stdout) {
-		fprintf(stdout, buf, NULL);
-		gtk_text_buffer_insert_with_tags_by_name(buffer, &iter,
-							 buf, -1, "bold",
-							 "lmarg", NULL);
+		fputs(buf, stdout);
+		if (buffer)
+			gtk_text_buffer_insert_with_tags_by_name(buffer, &iter,
+								 buf, -1, "bold",
+								 "lmarg", NULL);
 	}
 
 	/* Fix warning: variable ‘len’ set but not used [-Wunused-but-set-variable] */
 	return len;
 }
 
-static void analyse(struct jesd204b_xcvr_eyescan_info *info,
-		    unsigned long long *data, unsigned int width,
-		    unsigned int height, FILE *gp)
-{
-	unsigned *data_u32 = (unsigned *)data;
-	unsigned int x, y;
-	int xmin, xmax;
-	int ymin, ymax;
-
-	xmin = -1;
-	xmax = -1;
-	y = (height + 1) / 2;
-
-	for (x = 0; x < width; x++) {
-		if (!(info->lpm ? data_u32[y * width + x] & 0x0000FFFF :
-		      data[y * width + x] & 0xFFFF0000FFFF)) {
-			if (xmin == -1) {
-				xmin = x;
-			}
-
-			xmax = x;
-		}
-	}
-
-	ymin = -1;
-	ymax = -1;
-	x = (width + 1) / 2;
-
-	for (y = 0; y < height; y++) {
-		if (!(info->lpm ? data_u32[y * width + x] & 0x0000FFFF :
-		      data[y * width + x] & 0xFFFF0000FFFF)) {
-			if (ymin == -1) {
-				ymin = y;
-			}
-
-			ymax = y;
-		}
-	}
-
-	y = (height + 1) / 2;
-	x = (width + 1) / 2;
-	xmin -= x;
-	xmax -= x;
-	ymin -= y;
-	ymax -= y;
-
-	fprintf(gp, "set label 'Eye-Opening:' at -0.48,-90 front\n");
-	fprintf(gp, "set label 'H: %.3f (UI)' at -0.48,-105 front\n",
-		(float)xmax / ((float)info->es_hsize) - (float)xmin / ((float)info->es_hsize));
-	fprintf(gp, "set label 'V: %d (CODES)' at -0.48,-120 front\n",
-		ymax - ymin);
-
-	print_output_sys(stdout, "   H: %.3f (UI)\n",
-			 (float)xmax / ((float)info->es_hsize)  - (float)xmin / ((float)info->es_hsize));
-	print_output_sys(stdout, "   V: %d (CODES)\n", ymax - ymin);
-}
-
-double calc_ber(struct jesd204b_xcvr_eyescan_info *info,
-		unsigned long long smpl, unsigned prescale)
-{
-	unsigned long long err_ut0, err_ut1, cnt_ut0, cnt_ut1;
-	double ber;
-
-	if (info->lpm) {
-		err_ut0 = smpl & 0xFFFF;
-		cnt_ut0 = (smpl >> 16) & 0xFFFF;
-
-		if ((err_ut0) == 0) {
-			ber = 1 / (double)((info->cdr_data_width << (1 + prescale)) * cnt_ut0);
-		} else {
-			ber = err_ut0 / (double)((info->cdr_data_width << (1 + prescale)) * cnt_ut0);
-		}
-
-	} else {
-		err_ut0 = smpl & 0xFFFF;
-		err_ut1 = (smpl >> 32) & 0xFFFF;
-		cnt_ut0 = (smpl >> 16) & 0xFFFF;
-		cnt_ut1 = (smpl >> 48) & 0xFFFF;
-
-		if ((err_ut0 + err_ut1) == 0)
-			ber =
-				1 / (double)((info->cdr_data_width << (1 + prescale)) *
-					     (cnt_ut0 + cnt_ut1));
-		else
-			ber = (err_ut0 * cnt_ut1 + err_ut1 * cnt_ut0) /
-			      (double)(2 * (info->cdr_data_width << (1 + prescale)) * cnt_ut0 * cnt_ut1);
-	}
-
-	return ber;
-}
-
 int plot(struct jesd204b_xcvr_eyescan_info *info, char *file, unsigned lane,
 	 unsigned p, char *file_png)
 {
 	static FILE *gp = NULL;
-	int ret, i, cnt;
-	unsigned long long *buf;
-	unsigned *buf_lpm;
-
+	struct eye_plot_opts opts;
+	struct eye_summary s;
+	struct eye_grid g;
 	FILE *pFile;
+	size_t ret, cnt;
+	void *buf;
+	int err, k;
 
 	if (gp == NULL) {
 		gp = popen("gnuplot", "w");
@@ -424,22 +356,66 @@ int plot(struct jesd204b_xcvr_eyescan_info *info, char *file, unsigned lane,
 		return -1;
 	}
 
-	cnt = info->es_hsize * info->es_vsize;	/* X,Y */
+	cnt = (size_t)info->es_hsize * info->es_vsize;	/* X,Y */
 
 	/* Check for malloc size overflow */
-	size_t elem_size = info->lpm ? 4 : 8;
-	if (cnt > 0 && elem_size > SIZE_MAX / cnt) {
+	if (cnt > 0 && eye_word_size(info) > SIZE_MAX / cnt) {
 		print_output_sys(stderr, "Error: allocation size too large\n");
 		return -1;
 	}
 
-	buf = malloc(cnt * elem_size);
-	buf_lpm = (unsigned *) buf;
-
+	buf = malloc(cnt * eye_word_size(info));
 	if (buf == NULL) {
 		print_output_sys(stderr, "Error: Failed to allocate memory\n");
 		return -ENOMEM;
 	}
+
+	pFile = fopen(file, "r");
+	if (pFile == NULL) {
+		print_output_sys(stderr, "%s:%d: open %s failed\n", __func__, __LINE__, file);
+		free(buf);
+		return -ENOENT;
+	}
+	ret = fread(buf, eye_word_size(info), cnt, pFile);
+	fclose(pFile);
+
+	if (ret != cnt) {
+		print_output_sys(stderr, "%s:%d: read failed\n", __func__, __LINE__);
+		free(buf);
+		return -EINVAL;
+	}
+
+	err = eye_grid_init(&g, info, buf, p);
+	free(buf);
+	if (err) {
+		print_output_sys(stderr, "%s:%d: eye decode failed\n", __func__, __LINE__);
+		return err;
+	}
+
+	eye_grid_extrapolate(&g);
+	eye_grid_summary(&g, &s);
+
+	print_output_sys(stdout, "   H: %.3f (UI)\n", s.open_h_ui);
+	if (eye_mv_per_code(info) > 0)
+		print_output_sys(stdout, "   V: %d (CODES) %.1f (mV)\n", s.open_v_codes,
+				 s.open_v_codes * eye_mv_per_code(info));
+	else
+		print_output_sys(stdout, "   V: %d (CODES)\n", s.open_v_codes);
+	print_output_sys(stdout, "Extrapolated (dual-Dirac):\n");
+	for (k = 0; k < EYE_NUM_TARGETS; k++) {
+		if (isnan(s.width_ui[k]))
+			print_output_sys(stdout, "   BER %.0e: H n/a", eye_target_ber[k]);
+		else
+			print_output_sys(stdout, "   BER %.0e: H %.3f (UI)", eye_target_ber[k],
+					 s.width_ui[k]);
+		if (isnan(s.height_codes[k]))
+			print_output_sys(stdout, " V n/a\n");
+		else
+			print_output_sys(stdout, " V %.1f (CODES)\n", s.height_codes[k]);
+	}
+
+	/* Start from defaults, the pipe is kept open between plots */
+	fprintf(gp, "reset\n");
 
 	if (file_png == NULL) {
 		/* This doesn't work for all versions of GTK/Gnuplot:
@@ -450,75 +426,29 @@ int plot(struct jesd204b_xcvr_eyescan_info *info, char *file, unsigned lane,
 		fprintf(gp, "set mouse nozoomcoordinates\n");
 		fprintf(gp, "set autoscale\n");
 	} else {
-		fprintf(gp, "set term png\n");
+		fprintf(gp, "set term png size %d,%d\n", EYE_PNG_WIDTH, EYE_PNG_HEIGHT);
 		fprintf(gp, "set output '%s'\n", file_png);
 	}
 
+	opts.title_prefix = eye_title_prefix(info);
+	opts.lane = lane;
+	opts.lane_rate_khz = info->lane_rate;
+	opts.lpm = info->lpm;
+	eye_gnuplot_emit(gp, &g, info, &opts);
 
-	fprintf(gp, "set decimalsign locale\n");
-	fprintf(gp, "set view map\n");
-	fprintf(gp, "unset label\n");
-	fprintf(gp, "set contour base\n");
-	fprintf(gp, "set ylabel 'Vertical Offset (CODES)'\n");
-	fprintf(gp, "set xlabel 'Horizontal Offset (UI)'\n");
-	fprintf(gp, "set palette rgbformulae 7,5,15\n");
-	fprintf(gp, "set title '"
-		"JESD204 Lane%i @ %.2f Gbps %s (Max BER %.1e)'\n",
-		lane, (double)info->lane_rate / 1000000, info->lpm ? "LPM" : "DFE",
-		calc_ber(info, 0xFFFF0000FFFF0000, p));
-
-	fprintf(gp,
-		"set label 'Xilinx 2D Statistical Eye Scan' at graph 0.0,1.2 left front\n");
-
-	fprintf(gp, "set grid xtics ytics front lc rgb 'grey'\n");
-	fprintf(gp, "set cblabel 'BER 10E'\n");
-	fprintf(gp, "set cntrparam levels incremental -1,-1,%i\n",
-		(int)log10(calc_ber(info, 0xFFFF0000FFFF0000, p)));
-	fprintf(gp,
-		"set arrow from -0.175,0 to 0,22.5 nohead front lw 1 lc rgb \'white\'\n");
-	fprintf(gp,
-		"set arrow from 0,22.5 to 0.175,0 nohead front lw 1 lc rgb \'white\'\n");
-	fprintf(gp,
-		"set arrow from 0.175,0 to 0,-22.5 nohead front lw 1 lc rgb \'white\'\n");
-	fprintf(gp,
-		"set arrow from 0,-22.5 to -0.175,0 nohead front lw 1 lc rgb \'white\'\n");
-	fprintf(gp, "set label 'MASK' at 0,0 center front tc rgb 'white'\n");
-
-	pFile = fopen(file, "r");
-	ret = fread(buf, info->lpm ? 4 : 8, cnt, pFile);
-	fclose(pFile);
-
-	if (ret != cnt) {
-		print_output_sys(stderr, "%s:%d: read failed\n", __func__, __LINE__);
-		return -EINVAL;
-	}
-
-	analyse(info, buf, info->es_hsize, info->es_vsize, gp);
-
-	fprintf(gp, "splot '-' using 2:1:(log10($3)) with pm3d title ' '\n");
-
+	if (file_png)
+		fprintf(gp, "unset output\n");
 	fflush(gp);
 
-	for (i = 0; i < cnt; i++) {
-		if (i % info->es_hsize == 0) {
-			fprintf(gp, "\n");
-		}
-
-		fprintf(gp, "%f %f %e\n",
-			((float)(i / info->es_hsize) - (info->es_vsize / 2)),
-			((float)(i % info->es_hsize) - (info->es_hsize / 2)) / (info->es_hsize - 1),
-			calc_ber(info, info->lpm ? buf_lpm[i] : buf[i], p));
-
-	}
-
-	fprintf(gp, "e\n");
-	fflush(gp);
-
-	if (buf) {
-		free(buf);
-	}
+	eye_grid_free(&g);
 
 	return 0;
+}
+
+const char *eye_title_prefix(const struct jesd204b_xcvr_eyescan_info *info)
+{
+	return (info->ext_link_owner == 1 || eyescan_aurora_idx >= 0) ?
+	       "Aurora" : "JESD204";
 }
 
 int write_sysfs(char *filename, char *basedir, char *val)
@@ -526,30 +456,31 @@ int write_sysfs(char *filename, char *basedir, char *val)
 	return jesd_write_attr(basedir, filename, val);
 }
 
-int get_eye_data(struct jesd204b_xcvr_eyescan_info *info, char *filename,
-		 char *basedir, char *filename_out)
+int read_eye_buffer(struct jesd204b_xcvr_eyescan_info *info,
+		    const char *filename, const char *basedir, void **out)
 {
-	FILE *sysfsfp = NULL, *pFile;
+	FILE *sysfsfp = NULL;
 	char temp[PATH_MAX];
-	unsigned long long *buf;
+	void *buf;
 	char *hex_buf = NULL;
-	char *hex_buf2 = NULL;
-	int ret = 0;
+	size_t cnt, elem_size, ret = 0;
+
+	*out = NULL;
+
 	/* Check for integer overflow */
 	if (info->es_hsize > 0 && info->es_vsize > UINT_MAX / info->es_hsize) {
 		return -EINVAL;
 	}
 
-	unsigned cnt = info->es_hsize * info->es_vsize;	/* X,Y */
+	cnt = (size_t)info->es_hsize * info->es_vsize;	/* X,Y */
 
 	/* Check for malloc size overflow */
-	size_t elem_size = info->lpm ? 4 : 8;
+	elem_size = eye_word_size(info);
 	if (cnt > 0 && elem_size > SIZE_MAX / cnt) {
 		return -EINVAL;
 	}
 
-	size_t total_size = cnt * elem_size;
-	buf = malloc(total_size);
+	buf = malloc(cnt * elem_size);
 
 	if (buf == NULL) {
 		return -ENOMEM;
@@ -558,106 +489,136 @@ int get_eye_data(struct jesd204b_xcvr_eyescan_info *info, char *filename,
 	/* Try libiio first if available */
 	if (g_jesd_iio_ctx) {
 		size_t chunk_size = 4095; /* 4096 - 1 for null terminator */
-		unsigned idx = 0;
+		size_t idx = 0;
+		long long int eye_data_available;
+		int err;
 
 		/* For libiio, construct the full filename path for reading */
 		struct iio_device *dev = get_iio_device_from_path(basedir);
 
+		if (!dev) {
+			print_output_sys(stderr, "%s: no IIO device for %s\n", __func__, basedir);
+			free(buf);
+			return -ENODEV;
+		}
+
 		/* Allocate buffer for hex string reads */
-		hex_buf2 = malloc(chunk_size + 1);
-		if (hex_buf2 == NULL) {
+		hex_buf = malloc(chunk_size + 1);
+		if (hex_buf == NULL) {
 			free(buf);
 			return -ENOMEM;
 		}
 
-		if (dev) {
-			long long int  eye_data_available;
-
-			/* Wait for data to be available */
-			do {
-				sleep(1);
-				ret = jesd_iio_device_attr_read_longlong(dev, "eye_data_available", &eye_data_available);
-				if (ret < 0 && ret != -EBUSY) {
-					fprintf(stderr, "Failed to read eye_data_available: %d\n", ret);
-					goto error_cleanup;
-				}
-			} while (ret == -EBUSY);
-
-			/* Read data in chunks until we have all bytes */
-			while (idx < cnt) {
-				hex_buf = hex_buf2;
-				ret = jesd_iio_device_attr_read(dev, "eye_data_partial", hex_buf, chunk_size + 1);
-				if (ret < 0) {
-					print_output_sys(stderr, "%s:%d: read failed (%d)\n",
-							 __func__, __LINE__, ret);
-					goto error_cleanup;
-				}
-
-
-				// Parse the comma-separated hex string
-				char *saveptr = NULL;
-				char *token = strtok_r(hex_buf, ",", &saveptr);
-
-				while (token && idx < cnt) {
-					if (info->lpm) {
-						((unsigned *)buf)[idx] = (unsigned)strtoul(token, NULL, 16);
-					} else {
-						((unsigned long long *)buf)[idx] = strtoull(token, NULL, 16);
-					}
-					token = strtok_r(NULL, ",", &saveptr);
-					idx++;
-				}
+		/* Wait for data to be available */
+		do {
+			sleep(1);
+			err = jesd_iio_device_attr_read_longlong(dev, "eye_data_available", &eye_data_available);
+			if (err < 0 && err != -EBUSY) {
+				fprintf(stderr, "Failed to read eye_data_available: %d\n", err);
+				goto error_cleanup;
 			}
-			ret = idx;
+		} while (err == -EBUSY);
+
+		/* Read data in chunks until we have all bytes */
+		while (idx < cnt) {
+			char *saveptr = NULL;
+			char *token;
+			size_t start = idx;
+
+			memset(hex_buf, 0, chunk_size + 1);
+			err = jesd_iio_device_attr_read(dev, "eye_data_partial", hex_buf, chunk_size + 1);
+			if (err < 0) {
+				print_output_sys(stderr, "%s:%d: read failed (%d)\n",
+						 __func__, __LINE__, err);
+				goto error_cleanup;
+			}
+
+			// Parse the comma-separated hex string
+			token = strtok_r(hex_buf, ",", &saveptr);
+
+			while (token && idx < cnt) {
+				if (info->lpm) {
+					((unsigned *)buf)[idx] = (unsigned)strtoul(token, NULL, 16);
+				} else {
+					((unsigned long long *)buf)[idx] = strtoull(token, NULL, 16);
+				}
+				token = strtok_r(NULL, ",", &saveptr);
+				idx++;
+			}
+
+			if (idx == start) {
+				/* No progress: the driver has no more data */
+				err = -EIO;
+				print_output_sys(stderr, "%s:%d: short eye data (%zu of %zu)\n",
+						 __func__, __LINE__, idx, cnt);
+				goto error_cleanup;
+			}
 		}
+		ret = idx;
+		free(hex_buf);
 	} else {
 		/* Use sysfs method */
 		snprintf(temp, sizeof(temp), "%s/%s", basedir, filename);
 		sysfsfp = fopen(temp, "r");
 
 		if (sysfsfp == NULL) {
+			int err = -errno;
+
 			free(buf);
-			return -errno;
+			return err;
 		}
 
-		ret = fread(buf, info->lpm ? 4 : 8, cnt, sysfsfp);
+		ret = fread(buf, elem_size, cnt, sysfsfp);
 		fclose(sysfsfp);
 	}
 
 	if (ret != cnt) {
-		print_output_sys(stderr, "%s:%d: read failed ret %d cnt %d\n", __func__, __LINE__, ret, cnt);
+		print_output_sys(stderr, "%s:%d: read failed ret %zu cnt %zu\n", __func__, __LINE__, ret, cnt);
+		free(buf);
 		return -EINVAL;
 	}
+
+	*out = buf;
+
+	return 0;
+
+error_cleanup:
+	free(hex_buf);
+	free(buf);
+	return -EIO;
+}
+
+int get_eye_data(struct jesd204b_xcvr_eyescan_info *info, char *filename,
+		 char *basedir, char *filename_out)
+{
+	size_t cnt = (size_t)info->es_hsize * info->es_vsize;
+	FILE *pFile;
+	void *buf;
+	int ret;
+
+	ret = read_eye_buffer(info, filename, basedir, &buf);
+	if (ret)
+		return ret;
 
 	pFile = fopen(filename_out, "w");
 
 	if (pFile == NULL) {
+		ret = -errno;
 		print_output_sys(stderr, "%s:%d: open failed\n", __func__, __LINE__);
 		free(buf);
-		return -errno;
+		return ret;
 	}
 
-	ret = fwrite(buf, info->lpm ? 4 : 8, cnt, pFile);
+	ret = fwrite(buf, eye_word_size(info), cnt, pFile) != cnt;
 	fclose(pFile);
 	free(buf);
 
-	if (ret != cnt) {
+	if (ret) {
 		print_output_sys(stderr, "%s:%d: write failed\n", __func__, __LINE__);
 		return -EINVAL;
 	}
 
-
 	return 0;
-error_cleanup:
-	if (sysfsfp)
-		fclose(sysfsfp);
-	if (hex_buf)
-		free(hex_buf);
-	if (buf)
-		free(buf);
-	return ret;
-
-
 }
 
 int get_eye(struct jesd204b_xcvr_eyescan_info *info, unsigned lane,
@@ -684,7 +645,7 @@ int get_eye(struct jesd204b_xcvr_eyescan_info *info, unsigned lane,
 	}
 
 	snprintf(temp, sizeof(temp), "Lane %d : %.2e",
-		 lane, calc_ber(info, 0xFFFF0000FFFF0000, prescale));
+		 lane, eye_calc_ber(info, 0xFFFF0000FFFF0000, prescale));
 
 	/* gdk_threads_enter() is deprecated */
 	gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(finished_eyes),
@@ -703,46 +664,32 @@ int get_eye(struct jesd204b_xcvr_eyescan_info *info, unsigned lane,
 int read_eyescan_info(const char *basedir,
 		      struct jesd204b_xcvr_eyescan_info *info)
 {
-	FILE *pFile;
-	char temp[PATH_MAX];
+	char buf[1024];
 	int ret;
 
-	if (g_jesd_iio_ctx && strstr(basedir, "iio:")) {
-		char buf[1024];
+	/* Works for both sysfs paths and "iio:" devices */
+	ret = jesd_read_attr(basedir, "eyescan_info", buf, sizeof(buf));
+	if (ret == -ENODATA) {
+		/*
+		 * Since Linux commit ee9715959ae1 ("iio: jesd204: axi_adxcvr: Add
+		 * access checks for eye_data and PRBS attributes") the driver
+		 * hides eyescan_info until a lane has been written to "enable",
+		 * which is never the case right after boot. Enable lane 0 once
+		 * and read it again; the scan writes the requested lane later.
+		 */
+		write_sysfs(JESD204B_LANE_ENABLE, (char *)basedir, "0");
 		ret = jesd_read_attr(basedir, "eyescan_info", buf, sizeof(buf));
-		if (ret < 0) {
-			print_output_sys(stderr, "Failed to read eyescan_info attribute\n");
-			print_output_sys(stderr, "Select axi-adxcvr-rx device!\n");
-			return ret;
-		}
-
-		pFile = fmemopen(buf, strlen(buf), "r");
-		if (!pFile) {
-			return -errno;
-		}
-	} else {
-		snprintf(temp, sizeof(temp), "%s/eyescan_info", basedir);
-		pFile = fopen(temp, "r");
-
-		if (pFile == NULL) {
-			print_output_sys(stderr, "Failed to read JESD204 device file: %s\n",
-					 temp);
-
-			print_output_sys(stderr, "Select axi-adxcvr-rx device!\n");
-
-			return -errno;
-		}
+	}
+	if (ret < 0) {
+		print_output_sys(stderr, "Failed to read eyescan_info of %s\n", basedir);
+		print_output_sys(stderr, "Select axi-adxcvr-rx device!\n");
+		return ret;
 	}
 
-	ret = fscanf(pFile, "x%d,y%d CDRDW: %llu LPM: %d NL: %d LR: %lu\n",
-		     &info->es_hsize, &info->es_vsize, &info->cdr_data_width,
-		     &info->lpm, &info->num_lanes, &info->lane_rate);
-
-	fclose(pFile);
-
-	if (ret != 6) {
+	ret = eyescan_info_parse(buf, info);
+	if (ret) {
 		print_output_sys(stderr, "Failed to read full eyescan_info\n");
-		return -EINVAL;
+		return ret;
 	}
 
 	return 0;
@@ -819,7 +766,7 @@ void save_plot_pressed_cb(GtkButton *button, gpointer user_data)
 	}
 
 	for (i = 0; i <= MAX_PRESCALE; i++) {
-		tmp2 = calc_ber(info, 0xFFFF0000FFFF0000, i);
+		tmp2 = eye_calc_ber(info, 0xFFFF0000FFFF0000, i);
 		places = pow(10.0, round(abs(log10(tmp2))));
 		tmp2 = (round(tmp2 * places * 1000.0)) / (places * 1000.0);
 
@@ -900,7 +847,7 @@ void show_pressed_cb(GtkButton *button, gpointer user_data)
 	}
 
 	for (i = 0; i <= MAX_PRESCALE; i++) {
-		tmp2 = calc_ber(info, 0xFFFF0000FFFF0000, i);
+		tmp2 = eye_calc_ber(info, 0xFFFF0000FFFF0000, i);
 		places = pow(10.0, round(abs(log10(tmp2))));
 		tmp2 = (round(tmp2 * places * 1000.0)) / (places * 1000.0);
 
@@ -917,7 +864,7 @@ void show_pressed_cb(GtkButton *button, gpointer user_data)
 	print_output_sys(stdout, "LANE%d P(%d) @ %.2f Gbps\n", lane, prescale,
 			 (double)info->lane_rate / 1000000);
 	print_output_sys(stdout, "Eye Center:\n  ERR: 0 BER: %.3e\n",
-			 calc_ber(info, 0xFFFF0000FFFF0000, prescale));
+			 eye_calc_ber(info, 0xFFFF0000FFFF0000, prescale));
 
 	plot(info, eye_filename, lane, prescale, NULL);
 	g_free(item);  /* Use g_free for GTK allocated memory */
@@ -958,6 +905,59 @@ void terminate_pressed_cb(GtkButton *button, gpointer user_data)
 	}
 }
 
+/* Select the entry with this text in a GtkComboBoxText */
+static void combo_select_text(GtkWidget *combo, const char *text)
+{
+	GtkTreeModel *model = gtk_combo_box_get_model(GTK_COMBO_BOX(combo));
+	GtkTreeIter it;
+	gboolean valid;
+	int i = 0;
+
+	for (valid = gtk_tree_model_get_iter_first(model, &it); valid;
+	     valid = gtk_tree_model_iter_next(model, &it), i++) {
+		gchar *str = NULL;
+
+		gtk_tree_model_get(model, &it, 0, &str, -1);
+		if (str && !strcmp(str, text)) {
+			g_free(str);
+			gtk_combo_box_set_active(GTK_COMBO_BOX(combo), i);
+			return;
+		}
+		g_free(str);
+	}
+}
+
+/*
+ * An xcvr is "Aurora" when eyescan_info reports EXT: 1 (monitor-only mode)
+ * or when an axi-aurora-status device names it in xcvr_label. Show the paired
+ * status device on the status page.
+ */
+static void aurora_pair_xcvr(struct jesd204b_xcvr_eyescan_info *info)
+{
+	char item[sizeof(AURORA_ITEM_PREFIX) + sizeof(aurora_devs[0].name)];
+
+	eyescan_aurora_idx = jesd_aurora_find_for_xcvr(aurora_devs, num_aurora_devs,
+						       info->gt_interface_path);
+
+	if (info->ext_link_owner != 1 && eyescan_aurora_idx < 0)
+		return;
+
+	print_output_sys(stdout, "Aurora transceiver (XT: %d, external link owner: %s)\n",
+			 info->xcvr_type, info->ext_link_owner == 1 ? "yes" :
+			 info->ext_link_owner == 0 ? "no" : "not reported");
+
+	if (eyescan_aurora_idx < 0) {
+		print_output_sys(stdout, "No axi-aurora-status device names this transceiver\n");
+		return;
+	}
+
+	print_output_sys(stdout, "Link status: %s (Status Information page)\n",
+			 aurora_devs[eyescan_aurora_idx].name);
+	snprintf(item, sizeof(item), AURORA_ITEM_PREFIX "%s",
+		 aurora_devs[eyescan_aurora_idx].name);
+	combo_select_text(jesd_core_selection, item);
+}
+
 void device_select_pressed_cb(GtkComboBoxText *combo_box, gpointer user_data)
 {
 	int i, ret;
@@ -989,13 +989,15 @@ void device_select_pressed_cb(GtkComboBoxText *combo_box, gpointer user_data)
 		return;
 	}
 
+	aurora_pair_xcvr(info);
+
 	gtk_combo_box_text_remove_all(GTK_COMBO_BOX_TEXT(min_ber));
 	gtk_combo_box_text_remove_all(GTK_COMBO_BOX_TEXT(max_ber));
 
 	/* Populate min/max BER combo boxes */
 	for (i = 0; i <= MAX_PRESCALE; i++) {
 		snprintf(temp, sizeof(temp), "%.2e",
-			 calc_ber(info, 0xFFFF0000FFFF0000, i));
+			 eye_calc_ber(info, 0xFFFF0000FFFF0000, i));
 		gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(min_ber),
 					       (const gchar *)temp);
 		gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(max_ber),
@@ -1290,9 +1292,228 @@ int jesd_update_status(const char *path)
 	return encoder;
 }
 
+static void aurora_show(gboolean show)
+{
+	if (show) {
+		gtk_widget_hide(jesd_status_frame);
+		gtk_widget_hide(jesd_lane_frame);
+		gtk_widget_show(aurora_frame);
+	} else {
+		gtk_widget_hide(aurora_frame);
+		gtk_widget_show(jesd_status_frame);
+		gtk_widget_show(jesd_lane_frame);
+	}
+}
+
+static GtkWidget *aurora_gt_label(const struct jesd_aurora_gt_value *v,
+				   enum jesd_aurora_gt_attr attr)
+{
+	GtkWidget *label = gtk_label_new(jesd_aurora_gt_text(v));
+	int ok = jesd_aurora_gt_value_ok(v, attr);
+
+	my_gtk_label_set_xalign(GTK_LABEL(label), 0);
+	gtk_label_set_selectable(GTK_LABEL(label), TRUE);
+	if (attr == AURORA_GT_EQ_CODES)
+		gtk_label_set_line_wrap(GTK_LABEL(label), TRUE);
+	if (ok >= 0)
+		set_widget_color(label, ok ? &color_green : &color_red);
+	else if (v->present && v->err)
+		set_widget_color(label, &color_orange);
+
+	return label;
+}
+
+/* Per-lane GT attributes: one row per attribute, one column per lane */
+static void aurora_update_gt(const struct jesd_aurora_gt_status *gt, int has_gt)
+{
+	GtkWidget *label;
+	char text[32];
+	int l, i, col;
+
+	if (aurora_gt_grid) {
+		gtk_widget_destroy(aurora_gt_grid);
+		aurora_gt_grid = NULL;
+	}
+
+	if (!has_gt)
+		return;
+
+	aurora_gt_grid = gtk_grid_new();
+	gtk_grid_set_column_spacing(GTK_GRID(aurora_gt_grid), 20);
+	gtk_grid_set_row_spacing(GTK_GRID(aurora_gt_grid), 4);
+
+	label = gtk_label_new(NULL);
+	gtk_label_set_markup(GTK_LABEL(label), "<b>GT</b>");
+	my_gtk_label_set_xalign(GTK_LABEL(label), 0);
+	gtk_grid_attach(GTK_GRID(aurora_gt_grid), label, 0, 0, 1, 1);
+
+	col = 1;
+	if (gt->has_dev) {
+		label = gtk_label_new("All lanes");
+		my_gtk_label_set_xalign(GTK_LABEL(label), 0);
+		gtk_grid_attach(GTK_GRID(aurora_gt_grid), label, col++, 0, 1, 1);
+	}
+	for (l = 0; l < gt->num_lanes; l++) {
+		g_snprintf(text, sizeof(text), "Lane %d", l);
+		label = gtk_label_new(text);
+		my_gtk_label_set_xalign(GTK_LABEL(label), 0);
+		gtk_grid_attach(GTK_GRID(aurora_gt_grid), label, col + l, 0, 1, 1);
+	}
+
+	for (i = 0; i < AURORA_GT_NUM_ATTRS; i++) {
+		int present = gt->dev[i].present;
+
+		for (l = 0; l < gt->num_lanes; l++)
+			present |= gt->lane[l][i].present;
+		if (!present)
+			continue;
+
+		label = gtk_label_new(jesd_aurora_gt_attrs[i].label);
+		my_gtk_label_set_xalign(GTK_LABEL(label), 0);
+		gtk_grid_attach(GTK_GRID(aurora_gt_grid), label, 0, i + 1, 1, 1);
+
+		col = 1;
+		if (gt->has_dev)
+			gtk_grid_attach(GTK_GRID(aurora_gt_grid),
+					aurora_gt_label(&gt->dev[i], i), col++, i + 1, 1, 1);
+		for (l = 0; l < gt->num_lanes; l++)
+			gtk_grid_attach(GTK_GRID(aurora_gt_grid),
+					aurora_gt_label(&gt->lane[l][i], i), col + l, i + 1, 1, 1);
+	}
+
+	gtk_container_add(GTK_CONTAINER(aurora_gt_holder), aurora_gt_grid);
+	gtk_widget_show_all(aurora_gt_grid);
+}
+
+static void aurora_update_status(int idx)
+{
+	static struct jesd_aurora_gt_status gt;
+	struct jesd_aurora_status st;
+	const char *note;
+	char text[64];
+	int i, ok, has_gt;
+
+	g_mutex_lock(mutex);
+	jesd_aurora_read_status(&aurora_devs[idx], &st);
+	has_gt = jesd_aurora_read_gt(&aurora_devs[idx], &gt);
+	note = jesd_aurora_xcvr_note(&aurora_devs[idx], aurora_sysroot, has_gt);
+	g_mutex_unlock(mutex);
+
+	for (i = 0; i < AURORA_NUM_ATTRS; i++) {
+		jesd_aurora_format(&st, i, text, sizeof(text));
+		gtk_label_set_text(GTK_LABEL(aurora_value[i]), text);
+		ok = jesd_aurora_value_ok(&st, i);
+		/* NULL restores the theme colour for informational/N/A values */
+		set_widget_color(aurora_value[i], ok < 0 ? NULL : ok ? &color_green : &color_red);
+	}
+
+	if (note) {
+		gtk_label_set_text(GTK_LABEL(aurora_note), note);
+		gtk_widget_show(aurora_note);
+	} else {
+		gtk_widget_hide(aurora_note);
+	}
+
+	aurora_update_gt(&gt, has_gt);
+}
+
+static int aurora_selected_idx(void)
+{
+	gchar *item = gtk_combo_box_text_get_active_text(GTK_COMBO_BOX_TEXT(jesd_core_selection));
+	int idx = jesd_aurora_find_item(aurora_devs, num_aurora_devs, item);
+
+	g_free(item);
+
+	return idx;
+}
+
+void aurora_clear_counters_cb(GtkButton *button, gpointer user_data)
+{
+	int idx = aurora_selected_idx();
+	int ret;
+
+	if (idx < 0)
+		return;
+
+	g_mutex_lock(mutex);
+	ret = jesd_aurora_clear_counters(&aurora_devs[idx]);
+	g_mutex_unlock(mutex);
+
+	if (ret)
+		print_output_sys(stderr, "Failed to clear the counters of %s (%d)\n",
+				 aurora_devs[idx].name, ret);
+
+	aurora_update_status(idx);
+}
+
+/* "Aurora Link Status" frame, shown in place of the JESD204 status */
+static void aurora_create_frame(GtkBuilder *builder)
+{
+	GtkWidget *box4 = GTK_WIDGET(gtk_builder_get_object(builder, "box4"));
+	GtkWidget *grid, *label, *align, *button, *vbox;
+	int i;
+
+	jesd_status_frame = GTK_WIDGET(gtk_builder_get_object(builder, "frame9"));
+	jesd_lane_frame = GTK_WIDGET(gtk_builder_get_object(builder, "frame_lane_status"));
+
+	aurora_frame = gtk_frame_new(NULL);
+	label = gtk_label_new(NULL);
+	gtk_label_set_markup(GTK_LABEL(label), "<b>Aurora Link Status</b>");
+	gtk_frame_set_label_widget(GTK_FRAME(aurora_frame), label);
+	gtk_frame_set_shadow_type(GTK_FRAME(aurora_frame), GTK_SHADOW_IN);
+	gtk_widget_set_margin_start(aurora_frame, 5);
+	gtk_widget_set_margin_end(aurora_frame, 5);
+	gtk_widget_set_margin_top(aurora_frame, 5);
+	gtk_widget_set_margin_bottom(aurora_frame, 5);
+
+	grid = gtk_grid_new();
+	gtk_grid_set_column_spacing(GTK_GRID(grid), 20);
+	gtk_grid_set_row_spacing(GTK_GRID(grid), 4);
+	gtk_widget_set_margin_start(grid, 12);
+
+	for (i = 0; i < AURORA_NUM_ATTRS; i++) {
+		label = gtk_label_new(jesd_aurora_attrs[i].label);
+		my_gtk_label_set_xalign(GTK_LABEL(label), 0);
+		gtk_grid_attach(GTK_GRID(grid), label, 0, i, 1, 1);
+
+		aurora_value[i] = gtk_label_new("N/A");
+		my_gtk_label_set_xalign(GTK_LABEL(aurora_value[i]), 0);
+		gtk_grid_attach(GTK_GRID(grid), aurora_value[i], 1, i, 1, 1);
+	}
+
+	button = gtk_button_new_with_label("Clear counters");
+	g_signal_connect(button, "clicked", G_CALLBACK(aurora_clear_counters_cb), NULL);
+	align = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+	gtk_box_pack_start(GTK_BOX(align), button, FALSE, FALSE, 0);
+	gtk_grid_attach(GTK_GRID(grid), align, 0, AURORA_NUM_ATTRS, 2, 1);
+
+	vbox = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
+	gtk_widget_set_margin_bottom(vbox, 6);
+	gtk_box_pack_start(GTK_BOX(vbox), grid, FALSE, FALSE, 0);
+
+	aurora_note = gtk_label_new(NULL);
+	my_gtk_label_set_xalign(GTK_LABEL(aurora_note), 0);
+	gtk_widget_set_margin_start(aurora_note, 12);
+	set_widget_color(aurora_note, &color_orange);
+	gtk_widget_set_no_show_all(aurora_note, TRUE);
+	gtk_box_pack_start(GTK_BOX(vbox), aurora_note, FALSE, FALSE, 0);
+
+	aurora_gt_holder = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+	gtk_widget_set_margin_start(aurora_gt_holder, 12);
+	gtk_box_pack_start(GTK_BOX(vbox), aurora_gt_holder, FALSE, FALSE, 0);
+
+	gtk_container_add(GTK_CONTAINER(aurora_frame), vbox);
+	gtk_box_pack_start(GTK_BOX(box4), aurora_frame, FALSE, TRUE, 2);
+	gtk_box_reorder_child(GTK_BOX(box4), aurora_frame, 1);
+
+	gtk_widget_show_all(aurora_frame);
+	gtk_widget_set_no_show_all(aurora_frame, TRUE);
+	gtk_widget_hide(aurora_frame);
+}
+
 static int update_status(GtkComboBoxText *combo_box, int *encoder)
 {
-	int cnt = 0;
+	int cnt = 0, idx;
 	char *path;
 
 	gchar *item = gtk_combo_box_text_get_active_text(GTK_COMBO_BOX_TEXT(combo_box));
@@ -1300,6 +1521,19 @@ static int update_status(GtkComboBoxText *combo_box, int *encoder)
 	if (item == NULL) {
 		return cnt;
 	}
+
+	idx = jesd_aurora_find_item(aurora_devs, num_aurora_devs, item);
+	if (idx >= 0) {
+		g_free(item);
+		if (grid) {
+			gtk_widget_destroy(GTK_WIDGET(grid));
+			grid = NULL;
+		}
+		aurora_show(TRUE);
+		aurora_update_status(idx);
+		return 0;
+	}
+	aurora_show(FALSE);
 
 	g_mutex_lock(mutex);
 	if (g_jesd_iio_ctx) {
@@ -1345,8 +1579,72 @@ void jesd_core_selection_cb(GtkComboBoxText *combo_box, gpointer user_data)
 	create_and_fill_model(cnt, encoder);
 }
 
+static void usage(const char *prog)
+{
+	fprintf(stderr,
+		"Usage: %s [-p PATH | -u URI]\n"
+		"       %s [-p PATH | --uri URI] [--device LABEL] [--lane N] [--prescale P]\n"
+		"            [--mv-per-code MV] [--timeout S] --out BASE\n"
+		"\n"
+		"  -p, --path PATH     sysfs root prefix (e.g. an sshfs mount)\n"
+		"  -u, --uri URI       libiio context URI (e.g. ip:192.168.2.1)\n"
+		"\n"
+		"Headless capture (no display needed), enabled by --out:\n"
+		"  --device LABEL      transceiver label or name (optional with one)\n"
+		"  --lane N            lane to scan (default 0)\n"
+		"  --prescale P        prescale 0..%d (default 0)\n"
+		"  --mv-per-code MV    vertical scale for the vertical_mv CSV column\n"
+		"  --timeout S         scan timeout in seconds (default: the longer of\n"
+		"                      600 s and the full-count scan time, 0: none)\n"
+		"  --out BASE          write BASE.csv and BASE.png\n",
+		prog, prog, MAX_PRESCALE);
+}
+
+static int parse_int(const char *arg, const char *name, long min, long max, long *val)
+{
+	char *end;
+
+	errno = 0;
+	*val = strtol(arg, &end, 0);
+	if (errno || end == arg || *end || *val < min || *val > max) {
+		fprintf(stderr, "Invalid %s: %s\n", name, arg);
+		return -EINVAL;
+	}
+
+	return 0;
+}
+
+enum {
+	OPT_DEVICE = 1000,
+	OPT_LANE,
+	OPT_PRESCALE,
+	OPT_OUT,
+	OPT_MV_PER_CODE,
+	OPT_TIMEOUT,
+};
+
 int main(int argc, char *argv[])
 {
+	static const struct option long_opts[] = {
+		{ "path",	 required_argument, NULL, 'p' },
+		{ "uri",	 required_argument, NULL, 'u' },
+		{ "device",	 required_argument, NULL, OPT_DEVICE },
+		{ "lane",	 required_argument, NULL, OPT_LANE },
+		{ "prescale",	 required_argument, NULL, OPT_PRESCALE },
+		{ "out",	 required_argument, NULL, OPT_OUT },
+		{ "mv-per-code", required_argument, NULL, OPT_MV_PER_CODE },
+		{ "timeout",	 required_argument, NULL, OPT_TIMEOUT },
+		{ "help",	 no_argument,	    NULL, 'h' },
+		{ NULL, 0, NULL, 0 }
+	};
+	struct eye_headless_opts headless = {
+		.lane = 0,
+		.prescale = 0,
+		.mv_per_code = 0,
+		.timeout_s = EYE_TIMEOUT_AUTO,
+	};
+	int headless_opt = 0;
+	long val;
 	GtkWidget *box2;
 	GtkWidget *box3;
 	GtkWidget *view;
@@ -1357,7 +1655,7 @@ int main(int argc, char *argv[])
 	char *uri = NULL;
 	opterr = 0;
 
-	while ((c = getopt(argc, argv, "p:u:")) != -1)
+	while ((c = getopt_long(argc, argv, "p:u:h", long_opts, NULL)) != -1)
 		switch (c) {
 		case 'p':
 			path = optarg;
@@ -1367,9 +1665,46 @@ int main(int argc, char *argv[])
 			uri = optarg;
 			remote = 1;
 			break;
+		case OPT_DEVICE:
+			headless.device = optarg;
+			headless_opt = 1;
+			break;
+		case OPT_LANE:
+			if (parse_int(optarg, "lane", 0, MAX_LANES - 1, &val))
+				return EXIT_FAILURE;
+			headless.lane = val;
+			headless_opt = 1;
+			break;
+		case OPT_PRESCALE:
+			if (parse_int(optarg, "prescale", 0, MAX_PRESCALE, &val))
+				return EXIT_FAILURE;
+			headless.prescale = val;
+			headless_opt = 1;
+			break;
+		case OPT_OUT:
+			headless.out = optarg;
+			break;
+		case OPT_MV_PER_CODE:
+			headless.mv_per_code = strtod(optarg, NULL);
+			headless_opt = 1;
+			break;
+		case OPT_TIMEOUT:
+			if (parse_int(optarg, "timeout", 0, INT_MAX, &val))
+				return EXIT_FAILURE;
+			headless.timeout_s = val;
+			headless_opt = 1;
+			break;
+		case 'h':
+			usage(argv[0]);
+			return 0;
 		case '?':
-			if (optopt == 'd' || optopt == 'p') {
-				fprintf(stderr, "Option -%c requires an argument.\n", optopt);
+			if (optopt == 0) {
+				fprintf(stderr, "Unknown or incomplete option `%s'.\n",
+					argv[optind - 1]);
+				usage(argv[0]);
+			} else if (optopt == 'u' || optopt == 'p' || optopt >= OPT_DEVICE) {
+				fprintf(stderr, "Option %s requires an argument.\n",
+					argv[optind - 1]);
 			} else if (isprint(optopt))
 				fprintf(stderr, "Unknown option `-%c'.\n%s [-p PATH] [-d DEVICEINDEX]\n",
 					optopt, argv[0]);
@@ -1386,6 +1721,17 @@ int main(int argc, char *argv[])
 
 	if (!path || !remote) {
 		path = "";
+	}
+
+	if (headless.out) {
+		/* Headless capture: no GTK, no display */
+		headless.uri = uri;
+		headless.sysroot = path;
+		return eye_headless_capture(&headless) ? EXIT_FAILURE : EXIT_SUCCESS;
+	} else if (headless_opt) {
+		fprintf(stderr, "--device, --lane, --prescale, --mv-per-code and --timeout need --out\n");
+		usage(argv[0]);
+		return EXIT_FAILURE;
 	}
 
 	if (uri) {
@@ -1516,12 +1862,30 @@ int main(int argc, char *argv[])
 	g_signal_connect(G_OBJECT(main_window), "destroy",
 			 G_CALLBACK(gtk_main_quit), NULL);
 
-	if (!get_devices(basedir, XCVR_DRIVER_NAME, "eyescan_info", device_select)) {
-		get_devices(basedir, XCVR_NEW_DRIVER_NAME, "eyescan_info", device_select);
-	}
+	aurora_create_frame(builder);
+	aurora_sysroot = path;
+	num_aurora_devs = jesd_aurora_find_devices(path, aurora_devs);
+
 	get_devices(basedir, JESD204_RX_DRIVER_NAME, "status", jesd_core_selection);
 	if (!g_jesd_iio_ctx) {
 		get_devices(basedir, JESD204_TX_DRIVER_NAME, "status", jesd_core_selection);
+	}
+
+	/* Aurora status devices go after the JESD204 cores */
+	for (i = 0; i < num_aurora_devs; i++) {
+		char item[sizeof(AURORA_ITEM_PREFIX) + sizeof(aurora_devs[0].name)];
+
+		if (snprintf(item, sizeof(item), AURORA_ITEM_PREFIX "%s",
+			     aurora_devs[i].name) >= (int)sizeof(item))
+			continue;
+		gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(jesd_core_selection), item);
+	}
+	if (gtk_combo_box_get_active(GTK_COMBO_BOX(jesd_core_selection)) < 0)
+		gtk_combo_box_set_active(GTK_COMBO_BOX(jesd_core_selection), 0);
+
+	/* Transceivers last: selecting one pairs it with its Aurora status */
+	if (!get_devices(basedir, XCVR_DRIVER_NAME, "eyescan_info", device_select)) {
+		get_devices(basedir, XCVR_NEW_DRIVER_NAME, "eyescan_info", device_select);
 	}
 
 	logo = GTK_IMAGE(gtk_builder_get_object(builder, "logo"));
