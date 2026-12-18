@@ -155,6 +155,23 @@ void eye_decode_word(const struct jesd204b_xcvr_eyescan_info *info,
 	}
 }
 
+double eye_scan_time_max(const struct jesd204b_xcvr_eyescan_info *info,
+			 unsigned prescale)
+{
+	double bits;
+
+	if (!info->lane_rate || !info->es_hsize || !info->es_vsize)
+		return 0;
+
+	/* lane_rate is in kHz */
+	bits = (double)(info->cdr_data_width << (1 + prescale)) * 0xFFFF;
+	if (!info->lpm)
+		bits *= 2;
+
+	return (double)info->es_hsize * info->es_vsize * bits /
+	       ((double)info->lane_rate * 1000);
+}
+
 double eye_calc_ber(const struct jesd204b_xcvr_eyescan_info *info,
 		    unsigned long long smpl, unsigned prescale)
 {

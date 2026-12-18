@@ -685,6 +685,30 @@ static void test_aurora_sysfs(void)
 	CHECK(!strcmp(jesd_aurora_gt_text(&v), "error -5"));
 }
 
+static void test_scan_time(void)
+{
+	struct jesd204b_xcvr_eyescan_info info;
+
+	memset(&info, 0, sizeof(info));
+	CHECK(eye_scan_time_max(&info, 6) == 0);
+
+	/* ZCU102 Aurora: 65 x 255 points, 32-bit RX, DFE */
+	info.es_hsize = 65;
+	info.es_vsize = 255;
+	info.cdr_data_width = 32;
+	info.lane_rate = 10312500;
+	CHECK_NEAR(eye_scan_time_max(&info, 6), 862.9, 0.1);
+
+	/* Half the rate takes twice as long, one prescale step doubles it */
+	info.lane_rate = 6250000;
+	CHECK_NEAR(eye_scan_time_max(&info, 6), 1423.8, 0.1);
+	CHECK_NEAR(eye_scan_time_max(&info, 7), 2 * 1423.8, 0.2);
+
+	/* LPM scans one UT sign */
+	info.lpm = 1;
+	CHECK_NEAR(eye_scan_time_max(&info, 6), 711.9, 0.1);
+}
+
 int main(int argc, char *argv[])
 {
 	if (argc == 3 && !strcmp(argv[1], "--make-fake-sysfs"))
@@ -693,6 +717,7 @@ int main(int argc, char *argv[])
 	test_parse();
 	test_mv_per_code();
 	test_qscale();
+	test_scan_time();
 	test_decode();
 	test_synthetic_eye();
 	test_closed_eye();

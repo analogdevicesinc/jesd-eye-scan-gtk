@@ -299,6 +299,7 @@ static int capture(const struct eye_headless_opts *o, const char *basedir)
 	struct eye_grid g;
 	char file[PATH_MAX], val[32];
 	int ret, k, num_aurora, aurora_idx = -1;
+	unsigned timeout_s;
 	double mv_per_code;
 	void *raw;
 
@@ -361,7 +362,15 @@ static int capture(const struct eye_headless_opts *o, const char *basedir)
 		return ret;
 	}
 
-	ret = wait_scan_done(info.gt_interface_path, o->timeout_s);
+	timeout_s = o->timeout_s;
+	if (timeout_s == EYE_TIMEOUT_AUTO) {
+		double t_max = eye_scan_time_max(&info, o->prescale);
+
+		timeout_s = t_max > EYE_TIMEOUT_MIN_S ? (unsigned)ceil(t_max) : EYE_TIMEOUT_MIN_S;
+		printf("Scan timeout: %u s\n", timeout_s);
+	}
+
+	ret = wait_scan_done(info.gt_interface_path, timeout_s);
 	if (ret)
 		return ret;
 

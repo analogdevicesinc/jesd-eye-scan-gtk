@@ -1594,7 +1594,8 @@ static void usage(const char *prog)
 		"  --lane N            lane to scan (default 0)\n"
 		"  --prescale P        prescale 0..%d (default 0)\n"
 		"  --mv-per-code MV    vertical scale for the vertical_mv CSV column\n"
-		"  --timeout S         scan timeout in seconds (default 600, 0: none)\n"
+		"  --timeout S         scan timeout in seconds (default: the longer of\n"
+		"                      600 s and the full-count scan time, 0: none)\n"
 		"  --out BASE          write BASE.csv and BASE.png\n",
 		prog, prog, MAX_PRESCALE);
 }
@@ -1640,7 +1641,7 @@ int main(int argc, char *argv[])
 		.lane = 0,
 		.prescale = 0,
 		.mv_per_code = 0,
-		.timeout_s = 600,
+		.timeout_s = EYE_TIMEOUT_AUTO,
 	};
 	int headless_opt = 0;
 	long val;

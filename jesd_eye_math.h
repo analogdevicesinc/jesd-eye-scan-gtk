@@ -67,6 +67,14 @@ void eye_decode_word(const struct jesd204b_xcvr_eyescan_info *info,
 		     unsigned long long *errors, unsigned long long *samples);
 
 /*
+ * Upper bound of the scan time in seconds: every point at the full sample
+ * count (0xFFFF), both UT signs in DFE mode. 0 when the lane rate or the
+ * grid size is unknown.
+ */
+double eye_scan_time_max(const struct jesd204b_xcvr_eyescan_info *info,
+			 unsigned prescale);
+
+/*
  * BER of one raw word, as shown by the eye plot. When there are no errors the
  * result is 1/samples, an upper bound rather than a measurement.
  */

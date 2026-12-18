@@ -14,6 +14,8 @@
 #ifndef JESD_EYE_SCAN_H_
 #define JESD_EYE_SCAN_H_
 
+#include <limits.h>
+
 #include "jesd_common.h"
 
 #define EYE_PNG_WIDTH	1000
@@ -44,8 +46,15 @@ struct eye_headless_opts {
 	int lane;
 	int prescale;
 	double mv_per_code;	/* vertical scale, <= 0 when unknown */
-	unsigned timeout_s;	/* scan timeout, 0 for none */
+	unsigned timeout_s;	/* scan timeout, 0 for none, EYE_TIMEOUT_AUTO */
 };
+
+/*
+ * Scale the timeout with the expected scan time: the larger of
+ * EYE_TIMEOUT_MIN_S and eye_scan_time_max().
+ */
+#define EYE_TIMEOUT_AUTO	UINT_MAX
+#define EYE_TIMEOUT_MIN_S	600
 
 /* Returns 0 on success or a negative errno */
 int eye_headless_capture(const struct eye_headless_opts *o);

@@ -298,7 +298,7 @@ headless capture prints the same GT values with the Aurora status.
 | `--lane N` | Lane to scan (default 0) |
 | `--prescale P` | ES prescale 0..31 (default 0). Each step doubles the samples per point and halves the BER floor |
 | `--mv-per-code MV` | Vertical scale for the `vertical_mv` column. Overrides the scale derived from `XT`/`VR` |
-| `--timeout S` | Scan timeout in seconds (default 600, 0 for none) |
+| `--timeout S` | Scan timeout in seconds, 0 for none. The default is the longer of 600 s and the time a scan takes when every point runs to the full sample count, which grows with the prescale and as the lane rate drops |
 | `--out BASE` | Write `BASE.csv` and `BASE.png` |
 
 The tool starts the scan the same way as the GUI, waits until the driver
